@@ -70,16 +70,16 @@ class PixelVQAReward:
         with urllib.request.urlopen(f"{self.url}/health", timeout=60) as r:
             return json.loads(r.read())
 
-    def _post_score(self, items: List[dict]) -> List[List[float]]:
-        body = json.dumps({"images": items}).encode()
+    def _post(self, path: str, payload: dict, key: str):
+        body = json.dumps(payload).encode()
         last = None
         for attempt in range(self.retries):
             req = urllib.request.Request(
-                f"{self.url}/score", data=body,
+                f"{self.url}{path}", data=body,
                 headers={"Content-Type": "application/json"}, method="POST")
             try:
                 with urllib.request.urlopen(req, timeout=self.timeout) as r:
-                    return json.loads(r.read())["per_question"]
+                    return json.loads(r.read())[key]
             except urllib.error.HTTPError as e:      # judge-side failure: don't retry
                 raise RuntimeError(f"reward server {e.code}: {e.read().decode()[:500]}") from e
             except (urllib.error.URLError, TimeoutError, ConnectionError) as e:
@@ -87,6 +87,9 @@ class PixelVQAReward:
                 if attempt + 1 < self.retries:
                     time.sleep(2.0 * (attempt + 1))
         raise RuntimeError(f"reward server {self.url} unreachable: {last}")
+
+    def _post_score(self, items: List[dict]) -> List[List[float]]:
+        return self._post("/score", {"images": items}, "per_question")
 
     # -- scoring --------------------------------------------------------------
 
@@ -118,6 +121,26 @@ class PixelVQAReward:
         am = [sum(q) / len(q) if q else 0.0 for q in per_question]
         gm = [geometric_mean(q) if q else 0.0 for q in per_question]
         return am, gm, per_question
+
+    def critique_images(self, codes: Sequence, prompts: Sequence[str],
+                        failed: Sequence[Sequence[Tuple[str, str]]] = None,
+                        max_new_tokens: int = 160) -> List[str]:
+        """The judge's own free-text critique per image (POST /critique, raw
+        replies; parse with llava/train/rl/vlm_critique.py). ``failed`` lists
+        the questions each image failed, to steer the critique to them."""
+        failed = failed if failed is not None else [[] for _ in codes]
+        assert len(codes) == len(prompts) == len(failed)
+        out: List[str] = []
+        for start in range(0, len(codes), self.images_per_request):
+            stop = start + self.images_per_request
+            items = [{"png_b64": _png_b64(im), "prompt": p, "failed": [list(qa) for qa in f]}
+                     for im, p, f in zip(self.decode_fn(codes[start:stop]),
+                                         prompts[start:stop], failed[start:stop])]
+            got = self._post("/critique", {"items": items, "max_new_tokens": max_new_tokens},
+                             "critiques")
+            assert len(got) == len(items), "reward server returned a mismatched critique count"
+            out.extend(got)
+        return out
 
     def combine(self, am: float, gm: float) -> float:
         return self.cfg.alpha * am + (1.0 - self.cfg.alpha) * gm

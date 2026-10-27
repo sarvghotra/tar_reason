@@ -35,10 +35,18 @@ it; see output_dir/dbg_rl_ft/bash.sh.
         --model /network/scratch/.../models/pre_train/Qwen3-VL-8B-Instruct \
         --port 8765 --batch_size 32 --answer_suffix geneval2
 
+``POST /critique`` uses the same model generatively: it writes the critique
+itself (llava/train/rl/vlm_critique.py) for the external-critic evals
+(eval/iterative_generation_adhoc_MDP_ext_critic.py). Greedy decoding.
+
 Protocol (JSON over HTTP, one connection per request):
-    GET  /health -> {"ok": true, "model": ..., "model_type": ..., "answer_suffix": ...}
-    POST /score  <- {"images": [{"png_b64": str, "vqa": [[question, answer], ...]}, ...]}
-                 -> {"per_question": [[float, ...], ...]}
+    GET  /health   -> {"ok": true, "model": ..., "model_type": ..., "answer_suffix": ...}
+    POST /score    <- {"images": [{"png_b64": str, "vqa": [[question, answer], ...]}, ...]}
+                   -> {"per_question": [[float, ...], ...]}
+    POST /critique <- {"items": [{"png_b64": str, "prompt": str,
+                                  "failed": [[question, answer], ...]}, ...],
+                       "max_new_tokens": int}
+                   -> {"critiques": [str, ...]}   (raw replies, parse with vlm_critique)
 """
 
 import argparse
@@ -60,6 +68,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from llava.train.rl.reward import ANSWER_SUFFIXES, answer_variants
+from llava.train.rl.vlm_critique import build_messages as critique_messages
 
 # Per-architecture prompt handling. Everything else (image before text, one
 # forward pass, fp32 softmax at the last position) is shared.
@@ -97,6 +106,8 @@ def parse_args():
                         "duplicates summed twice, and the bare space of variants like ' 6' "
                         "credited -- so the score is the benchmark's own number (use it for "
                         "the oracle judge). 'strict' dedupes and drops bare-space variants.")
+    p.add_argument("--critique_batch_size", type=int, default=16,
+                   help="Images per generate call for POST /critique.")
     p.add_argument("--attn_implementation", default="sdpa",
                    help="sdpa matches GenEval2's default.")
     p.add_argument("--device", default="cuda")
@@ -115,7 +126,8 @@ class Judge:
     """Frozen VLM scoring (image, question) rows by answer-token probability."""
 
     def __init__(self, model_path, answer_suffix, batch_size, device, attn_implementation,
-                 image_soft_tokens=None, answer_id_mode="strict", share_image_prefix=False):
+                 image_soft_tokens=None, answer_id_mode="strict", share_image_prefix=False,
+                 critique_batch_size=16):
         from transformers import AutoConfig, AutoModelForImageTextToText, AutoProcessor
 
         self.model_type = getattr(AutoConfig.from_pretrained(model_path), "model_type", "?")
@@ -139,6 +151,7 @@ class Judge:
             p.requires_grad_(False)
         self.device = device
         self.batch_size = batch_size
+        self.critique_batch_size = critique_batch_size
         self.image_soft_tokens = image_soft_tokens
         self.answer_id_mode = answer_id_mode
         # transformers >= 5 wants processor arguments (padding) in processor_kwargs;
@@ -328,6 +341,23 @@ class Judge:
                                "--no-share_image_prefix")
         self._prefix_checked = True
 
+    @torch.inference_mode()
+    def critique(self, images, prompts, failed_lists, max_new_tokens):
+        """Greedy free-text critique per image (vlm_critique.build_messages)."""
+        out = []
+        for start in range(0, len(images), self.critique_batch_size):
+            stop = start + self.critique_batch_size
+            messages = [critique_messages(image, prompt, failed) for image, prompt, failed
+                        in zip(images[start:stop], prompts[start:stop], failed_lists[start:stop])]
+            inputs = self._template_inputs(messages).to(self.device)
+            generated = self.model.generate(
+                **inputs, max_new_tokens=max_new_tokens, do_sample=False,
+                temperature=None, top_p=None, top_k=None,
+                pad_token_id=self.processor.tokenizer.pad_token_id)
+            out.extend(self.processor.batch_decode(
+                generated[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True))
+        return [text.strip() for text in out]
+
 
 class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -352,22 +382,37 @@ class Handler(BaseHTTPRequestHandler):
             self._send(404, {"error": f"no such path: {self.path}"})
 
     def do_POST(self):
-        if self.path.rstrip("/") != "/score":
+        path = self.path.rstrip("/")
+        if path not in ("/score", "/critique"):
             self._send(404, {"error": f"no such path: {self.path}"})
             return
         try:
             n = int(self.headers.get("Content-Length", 0))
             req = json.loads(self.rfile.read(n))
-            items = req["images"]
+            items = req["images"] if path == "/score" else req["items"]
             images = [Image.open(io.BytesIO(base64.b64decode(it["png_b64"]))).convert("RGB")
                       for it in items]
-            vqa_lists = [[tuple(qa) for qa in it["vqa"]] for it in items]
+            if path == "/score":
+                vqa_lists = [[tuple(qa) for qa in it["vqa"]] for it in items]
+            else:
+                prompts = [str(it["prompt"]) for it in items]
+                failed_lists = [[tuple(qa) for qa in it.get("failed") or []] for it in items]
+                max_new_tokens = int(req.get("max_new_tokens", 160))
         except Exception as e:                                  # malformed request
             self._send(400, {"error": f"{type(e).__name__}: {e}"})
             return
         try:
             t0 = time.time()
             # One judge, many training ranks: serialise the GPU work.
+            if path == "/critique":
+                with self.server.lock:
+                    critiques = self.server.judge.critique(
+                        images, prompts, failed_lists, max_new_tokens)
+                if self.server.verbose:
+                    print(f"[reward] {len(images)} critiques in {time.time() - t0:.1f}s",
+                          flush=True)
+                self._send(200, {"critiques": critiques})
+                return
             with self.server.lock:
                 per_question = self.server.judge.score(images, vqa_lists)
             if self.server.verbose:
@@ -391,7 +436,7 @@ def main():
     t0 = time.time()
     judge = Judge(args.model, args.answer_suffix, args.batch_size,
                   args.device, args.attn_implementation, args.image_soft_tokens,
-                  args.answer_id_mode, args.share_image_prefix)
+                  args.answer_id_mode, args.share_image_prefix, args.critique_batch_size)
     print(f"[reward] loaded {judge.model_type} in {time.time() - t0:.0f}s", flush=True)
 
     server = ThreadingHTTPServer((args.host, args.port), Handler)
