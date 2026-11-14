@@ -11,6 +11,7 @@ Per optimizer step, each rank:
      score(node)    = a*AM + (1-a)*GM of the node's image
      reward(draft)  = score(draft)                          (--draft_reward own)
                     = mean score over the draft's leaves    (--draft_reward children)
+                    = mean score of its round-1 children    (--draft_reward children_r1)
      reward(round k)= score(child) - score(parent)          (refined)
                     = -stop_penalty * max(0, stop_threshold - score(parent))
                                                             ("looks good")
@@ -116,10 +117,13 @@ def parse_args():
                    help="Decoded images per POST to the reward server.")
     p.add_argument("--reward_decode_batch", type=int, default=8,
                    help="Images de-tokenized per de-tokenizer forward pass.")
-    p.add_argument("--draft_reward", default="own", choices=["own", "children"],
+    p.add_argument("--draft_reward", default="own", choices=["own", "children", "children_r1"],
                    help="own: a draft is rewarded with its own score. children: with the "
                         "mean final score of its leaves, so it is credited for the outcome "
-                        "of the whole trajectory (refinement tokens keep the parent baseline).")
+                        "of the whole trajectory (refinement tokens keep the parent baseline). "
+                        "children_r1: with the mean score of its round-1 children, i.e. the "
+                        "outcome after one refinement for every draft (= children for one-round "
+                        "trees; for chain mode, where drafts of a prompt reach different depths).")
     p.add_argument("--stop_penalty", type=float, default=0.0,
                    help="A 'looks good' child is rewarded -stop_penalty * max(0, "
                         "stop_threshold - parent_score) instead of 0, so stopping on an "
@@ -151,6 +155,29 @@ def parse_args():
                         "them in the loss with the KL term only: an anchor to the reference "
                         "for critic-only training. --no-train_images instead drops them, "
                         "which leaves the shared LoRA free to drift them (t10).")
+    p.add_argument("--chain_siblings", type=int, default=0,
+                   help="Chain mode for training rollouts: every draft grows one chain of single "
+                        "refinements up to a random round k* in 1..len(branch)-1 and gets this many "
+                        "siblings at k* (a clean group: same history and critique). 0 = the full tree "
+                        "--branch describes. Only branch[0] (drafts per prompt) and len(branch) matter "
+                        "in chain mode. train/chain_{target,groups,flat_groups}_k log the groups per round.")
+    p.add_argument("--adv_rounds", default=None,
+                   help="Comma-separated rounds (0 = draft) whose tokens get a policy gradient. The "
+                        "other rounds stay in the loss with advantage 0, i.e. the KL term alone "
+                        "anchors them to the reference (unlike --no-train_drafts, which drops the "
+                        "draft tokens and leaves them free to drift). Default: every round.")
+    p.add_argument("--frozen_kl_coef", type=float, default=None,
+                   help="KL coefficient on the tokens of the rounds outside --adv_rounds (default: "
+                        "--kl_coef). Larger than --kl_coef = a stronger anchor on the frozen rounds "
+                        "without braking the trained ones. train/kl_r<k> logs the KL per round.")
+    p.add_argument("--chain_round_weights", default=None,
+                   help="Chain mode: comma-separated relative weights of rounds 1..len(branch)-1 as the "
+                        "branch round k* (default: uniform). '1,3' forms three times as many sibling "
+                        "groups at depth 2 as at depth 1.")
+    p.add_argument("--context_mode", default="full", choices=["full", "mdp"],
+                   help="What a refinement conditions on: 'full' = the whole chain so far; 'mdp' = the "
+                        "prompt + the latest image only (every round looks like round 1). Applies to "
+                        "training rollouts (one short training row per node) and to validation.")
     p.add_argument("--images_per_critique", type=int, default=1,
                    help="M: with --critique_source policy, every sampled critique (branch[k] "
                         "= K per parent) gets M images. The critique's tokens are trained "
@@ -255,6 +282,9 @@ def parse_args():
                         "reported as val/am_k etc., so am can be tracked past the trained depth.")
     p.add_argument("--save_steps", type=int, default=25)
     p.add_argument("--save_total_limit", type=int, default=3)
+    p.add_argument("--save_keep_every", type=int, default=0,
+                   help="Never prune checkpoints whose step is a multiple of this (0 = off). With a "
+                        "small --save_steps for resuming, keeps e.g. every 100th for evaluation.")
     p.add_argument("--logging_steps", type=int, default=1)
     p.add_argument("--report_to", default="none", choices=["none", "wandb"])
     p.add_argument("--run_name", default=None)
@@ -264,6 +294,9 @@ def parse_args():
                         "optimizer and scheduler, step 0). Ignored once --output_dir has a "
                         "checkpoint to resume from.")
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--dataset_seed", type=int, default=None,
+                   help="Seed of the training-prompt shuffle only (default: --seed). Resumed jobs "
+                        "must keep the same value to continue the same prompt stream.")
     # Optional decoded-image logging (needs the visual de-tokenizer weights).
     p.add_argument("--log_images", type=int, default=0)
     p.add_argument("--ar_path", default=None)
@@ -411,7 +444,10 @@ def save_checkpoint(model, optimizer, scheduler, step, args, device):
         cks = sorted(
             (int(n.split("-")[1]), n) for n in os.listdir(args.output_dir)
             if n.startswith("checkpoint-") and os.path.isfile(os.path.join(args.output_dir, n, "state.json")))
-        for _, name in cks[:-args.save_total_limit] if args.save_total_limit else []:
+        for s, name in cks[:-args.save_total_limit] if args.save_total_limit else []:
+            keep_every = getattr(args, "save_keep_every", 0)   # callers with their own parser (train_alphagrpo.py)
+            if keep_every and s % keep_every == 0:
+                continue
             shutil.rmtree(os.path.join(args.output_dir, name), ignore_errors=True)
         rank0_print(f"Saved {ck}")
     if dist.is_initialized():
@@ -530,8 +566,10 @@ def score_tree(batch: RolloutBatch, reward, draft_reward: str = "own",
     "penalty"``) or that minus the mean reward of the parent's refining
     children (``"sibling"``: just the penalty term if there are none); a
     draft gets its own score
-    (``draft_reward="own"``) or the mean final score of its leaves
-    (``"children"``). Intermediate rounds of deeper trees keep the
+    (``draft_reward="own"``), the mean final score of its leaves
+    (``"children"``) or the mean score of its round-1 children
+    (``"children_r1"``; a "looks good" child carries the draft's score, a
+    draft with no child keeps its own). Intermediate rounds of deeper trees keep the
     parent-relative delta.
     """
     if critique_break_weight is None:
@@ -571,6 +609,10 @@ def score_tree(batch: RolloutBatch, reward, draft_reward: str = "own",
         for root in batch.roots:
             leaves = descendant_leaves(root)
             root.reward = sum(reward.combine(l.am, l.gm) for l in leaves) / len(leaves)
+    elif draft_reward == "children_r1":
+        for root in batch.roots:
+            if root.children:
+                root.reward = sum(reward.combine(c.am, c.gm) for c in root.children) / len(root.children)
     elif draft_reward != "own":
         raise ValueError(f"Unknown draft_reward {draft_reward}")
 
@@ -607,6 +649,12 @@ def assign_advantages(batch: RolloutBatch, args, gcfg: GRPOConfig) -> Dict[str, 
         for n, a in zip(level, adv):
             n.adv = n.adv_txt = a
         tag = "draft" if level[0].round == 0 else "refine"
+        if tag == "refine" and args.chain_siblings > 0:
+            # Chain mode: a single-child chain step is not a sibling group; it has
+            # advantage 0 by construction and would read as a zero-variance group.
+            alone = sum(1 for n in level if len(n.parent.children) == 1)
+            st["groups"] -= alone
+            st["zero_var"] -= alone
         for k, v in st.items():
             c[f"{k}_{tag}"] += v
         if not two_level:
@@ -623,7 +671,31 @@ def assign_advantages(batch: RolloutBatch, args, gcfg: GRPOConfig) -> Dict[str, 
                 n.adv_txt = a
         for k, v in st.items():
             c[f"{k}_crit"] += v
+    if args.adv_rounds is not None:
+        # Rounds outside --adv_rounds keep their tokens in the loss with advantage
+        # 0: no policy gradient, only the KL-to-reference term holds them in place.
+        for level in batch.nodes_by_round:
+            for n in level:
+                if n.round not in args.adv_rounds:
+                    n.adv = n.adv_txt = 0.0
+                    if args.frozen_kl_coef is not None and args.kl_coef > 0:
+                        n.kl_scale = args.frozen_kl_coef / args.kl_coef
     return c
+
+
+def chain_stats(batch: RolloutBatch, num_rounds: int) -> Dict[str, float]:
+    """Chain mode: per branch round k, how many drafts drew k* = k (target), how
+    many sibling groups were formed there and how many of those had zero reward
+    spread (no gradient). Sums; same key set on every rank."""
+    s: Dict[str, float] = {}
+    for k in range(1, num_rounds + 1):
+        s[f"train/chain_target_{k}"] = float(sum(r.branch_round == k for r in batch.roots))
+        groups = ([n for n in batch.nodes_by_round[k - 1] if len(n.children) > 1]
+                  if k - 1 < len(batch.nodes_by_round) else [])
+        s[f"train/chain_groups_{k}"] = float(len(groups))
+        s[f"train/chain_flat_groups_{k}"] = float(sum(
+            1 for n in groups if max(c.reward for c in n.children) - min(c.reward for c in n.children) < 1e-8))
+    return s
 
 
 def tree_stats(batch: RolloutBatch, prefix: str, num_rounds: int,
@@ -751,6 +823,28 @@ def tree_stats(batch: RolloutBatch, prefix: str, num_rounds: int,
     s[f"{prefix}delta_gm"] = sum(n.gm - draft_of(n).gm for n in batch.leaves)
     s[f"{prefix}n_final"] = len(batch.leaves)
     pass_rates("final", batch.leaves)
+    # Fair depth curve: every draft counts once at every depth d, with its image
+    # after d rounds, or its last image if the chain ended earlier ("looks good",
+    # or nothing left to fix under the oracle). A draft with several leaves (a
+    # sibling group in training) contributes the mean over them, so a refined
+    # draft does not outweigh one that already passed. am_k above averages only
+    # the nodes present at round k, i.e. the chains still running, which is not
+    # comparable across rounds.
+    leaves_of: Dict[int, int] = {}
+    chains = [leaf.ancestors() for leaf in batch.leaves]
+    for chain in chains:
+        leaves_of[id(chain[0])] = leaves_of.get(id(chain[0]), 0) + 1
+    s[f"{prefix}n_drafts"] = float(len(leaves_of))
+    for d in range(num_rounds + 1):
+        tot, allpass = 0.0, 0.0
+        for chain in chains:
+            n = chain[min(d, len(chain) - 1)]
+            w = 1.0 / leaves_of[id(chain[0])]
+            tot += w * n.am
+            allpass += w * float(n.per_question is not None
+                                 and all(p >= fail_threshold for p in n.per_question))
+        s[f"{prefix}am_upto_{d}"] = tot
+        s[f"{prefix}allpass_upto_{d}"] = allpass
     return s
 
 
@@ -777,6 +871,10 @@ def finalize_stats(s: Dict[str, float], prefix: str) -> Dict[str, float]:
     n_final = max(s[f"{prefix}n_final"], 1.0)
     for key in ("am_final", "gm_final", "delta_am", "delta_gm"):
         out[f"{prefix}{key}"] = s[f"{prefix}{key}"] / n_final
+    n_drafts = max(s[f"{prefix}n_drafts"], 1.0)
+    for k in s:
+        if k.startswith((f"{prefix}am_upto_", f"{prefix}allpass_upto_")):
+            out[k] = s[k] / n_drafts
     # Ratio stats (fix_*, brk_*, pass_*): "<key>_num" / "<key>_den". A bucket
     # with no questions is logged as 0, so the wandb key set stays fixed.
     for k in s:
@@ -797,7 +895,7 @@ def finalize_stats(s: Dict[str, float], prefix: str) -> Dict[str, float]:
 def train_on_tree(model, rollout: TreeRollout, batch: RolloutBatch, args, gcfg: GRPOConfig,
                   optimizer, scheduler, device) -> Dict[str, float]:
     img_start, img_end = rollout.img_start, rollout.img_end
-    leaves = sorted(batch.leaves, key=lambda n: len(n.seq))
+    leaves = sorted(rollout.training_nodes(batch), key=lambda n: len(n.seq))
     if not args.train_images:
         # Only critique tokens train, and a critique's followers carry it as
         # KIND_NONE: their rows would run a full forward for an empty loss.
@@ -836,7 +934,10 @@ def train_on_tree(model, rollout: TreeRollout, batch: RolloutBatch, args, gcfg: 
             adv = r["adv"].to(device)[:, 1:][sel]
             weight = r["weight"].to(device)[:, 1:][sel]
             kinds = pk[:, 1:][sel]
-            loss, metrics = grpo_loss(logp, old_logps[i], ref_logps[i], adv, weight, kinds, denom, gcfg)
+            loss, metrics = grpo_loss(logp, old_logps[i], ref_logps[i], adv, weight, kinds, denom, gcfg,
+                                      kl_scale=r["kl_scale"].to(device)[:, 1:][sel],
+                                      rounds=r["round"].to(device)[:, 1:][sel],
+                                      num_rounds=rollout.cfg.num_rounds)
             loss.backward()
             w = float(weight.sum())
             for k, v in metrics.items():
@@ -859,6 +960,11 @@ def train_on_tree(model, rollout: TreeRollout, batch: RolloutBatch, args, gcfg: 
     for k in list(agg):
         if k not in ("loss", "grad_norm"):
             agg[k] /= denom
+    # Mean KL of each round's image tokens (kl_r0 = drafts): how far that round
+    # has moved from the reference. 0 when the step has no token of the round.
+    for r in range(rollout.cfg.num_rounds + 1):
+        part, w = agg.pop(f"kl_r{r}_part", 0.0), agg.pop(f"w_r{r}_part", 0.0)
+        agg[f"kl_r{r}"] = part / w if w > 0 else 0.0
     agg["train_tokens"] = n_tokens
     return agg
 
@@ -1069,7 +1175,17 @@ def main():
         reflect_top_p=args.reflect_top_p, gen_batch_size=args.gen_batch_size,
         min_refines=args.min_refines, refine_resample_tries=args.refine_resample_tries,
         images_per_critique=args.images_per_critique,
-        anchor_critiques=args.anchor_critiques)
+        anchor_critiques=args.anchor_critiques,
+        context_mode=args.context_mode, chain_siblings=args.chain_siblings,
+        chain_round_weights=([float(x) for x in args.chain_round_weights.split(",")]
+                             if args.chain_round_weights else None))
+    args.adv_rounds = ({int(x) for x in args.adv_rounds.split(",")} if args.adv_rounds else None)
+    assert args.adv_rounds is None or args.adv_rounds <= set(range(len(branch))), \
+        f"--adv_rounds {sorted(args.adv_rounds)} must be rounds of --branch (0..{len(branch) - 1})"
+    assert args.chain_siblings == 0 or (len(branch) >= 2 and args.images_per_critique == 1), \
+        "--chain_siblings needs len(--branch) >= 2 and --images_per_critique 1"
+    assert args.chain_siblings == 0 or args.critique_source != "policy", \
+        "--chain_siblings needs frozen critiques (--critique_source oracle | hybrid): the siblings share one"
     assert args.images_per_critique >= 1
     assert not args.anchor_critiques or args.critique_source != "policy", \
         "--anchor_critiques needs frozen critiques (--critique_source oracle | hybrid)"
@@ -1094,7 +1210,11 @@ def main():
                 f"fail_threshold={args.oracle_fail_threshold} "
                 f"anchor_critiques={args.anchor_critiques} "
                 f"critique_anchor_weight={args.critique_anchor_weight} "
-                f"kl_ratio_max={args.kl_ratio_max}")
+                f"kl_ratio_max={args.kl_ratio_max} "
+                f"context_mode={args.context_mode} chain_siblings={args.chain_siblings} "
+                f"chain_round_weights={args.chain_round_weights} "
+                f"adv_rounds={sorted(args.adv_rounds) if args.adv_rounds else 'all'} "
+                f"frozen_kl_coef={args.frozen_kl_coef}")
 
     base = model.get_base_model()
 
@@ -1128,7 +1248,8 @@ def main():
                       reflect_token_weight=args.reflect_token_weight,
                       kl_ratio_max=args.kl_ratio_max)
 
-    train_ds = GenEval2PromptDataset(args.data_path, seed=args.seed, rank=rank,
+    dataset_seed = args.seed if args.dataset_seed is None else args.dataset_seed
+    train_ds = GenEval2PromptDataset(args.data_path, seed=dataset_seed, rank=rank,
                                      world_size=world_size, max_atoms=args.max_atoms)
     # One entry per val set in the YAML, each logged under its own prefix
     # (val_<logname>/). A single set, or the set with logname "val", keeps the
@@ -1230,6 +1351,9 @@ def main():
                 metrics[f"train/frac_zero_adv_groups_{tag}"] = sums[f"train/adv_zero_var_{tag}"] / max(g, 1.0)
                 metrics[f"train/frac_floor_adv_groups_{tag}"] = sums[f"train/adv_floor_{tag}"] / max(g, 1.0)
                 metrics[f"train/adv_group_std_{tag}"] = sums[f"train/adv_std_sum_{tag}"] / max(nz, 1.0)
+            if args.chain_siblings > 0:
+                for kk, v in reduce_sum(chain_stats(batch, rollout.cfg.num_rounds), device).items():
+                    metrics[kk] = v
             if args.images_per_critique > 1:
                 metrics["train/frac_zero_adv_critique_groups"] = metrics["train/frac_zero_adv_groups_crit"]
             metrics.update({f"train/{k}": v for k, v in reduce_mean(train_metrics, device).items()})

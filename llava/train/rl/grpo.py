@@ -158,12 +158,19 @@ def normalize_groups(rewards: List[float], groups: List[int], cfg: GRPOConfig
 
 def grpo_loss(logp: torch.Tensor, old_logp: torch.Tensor, ref_logp: torch.Tensor,
               adv: torch.Tensor, weight: torch.Tensor, kinds: torch.Tensor,
-              denom: float, cfg: GRPOConfig):
+              denom: float, cfg: GRPOConfig,
+              kl_scale: Optional[torch.Tensor] = None, rounds: Optional[torch.Tensor] = None,
+              num_rounds: int = -1):
     """Token-level clipped surrogate + KL(policy || ref) estimator.
 
     All inputs are flat (N,) over the trainable tokens of one micro-batch.
     ``denom`` is the total token weight of the whole optimizer step so the
     micro-batch losses sum to a proper weighted mean.
+    ``kl_scale`` (N,) multiplies ``kl_coef`` per token (a stronger anchor on
+    frozen rounds). With ``rounds`` (N,: the round of the node owning each
+    token) and ``num_rounds`` the metrics carry, per round r, ``kl_r<r>_part``
+    and ``w_r<r>_part``: the image tokens' weighted KL sum and weight over the
+    micro-batch weight; their ratio after aggregation is that round's mean KL.
     """
     log_ratio = logp - old_logp
     ratio = log_ratio.exp()
@@ -181,7 +188,8 @@ def grpo_loss(logp: torch.Tensor, old_logp: torch.Tensor, ref_logp: torch.Tensor
         d_exp = d
     kl = d_exp.exp() - d - 1.0
 
-    tok = weight * (pg + cfg.kl_coef * kl)
+    kl_term = cfg.kl_coef * kl if kl_scale is None else cfg.kl_coef * kl_scale * kl
+    tok = weight * (pg + kl_term)
     loss = tok.sum() / denom
 
     with torch.no_grad():
@@ -203,4 +211,9 @@ def grpo_loss(logp: torch.Tensor, old_logp: torch.Tensor, ref_logp: torch.Tensor
             # Share of trained tokens whose KL gradient the cap bounded.
             "kl_capped_frac": float((w * (d_exp < d)).sum() / wsum),
         }
+        if rounds is not None:
+            for r in range(num_rounds + 1):
+                m = img & (rounds == r)
+                metrics[f"kl_r{r}_part"] = float((w * kl * m).sum() / wsum)
+                metrics[f"w_r{r}_part"] = float((w * m).sum() / wsum)
     return loss, metrics

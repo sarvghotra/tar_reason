@@ -34,6 +34,30 @@ with an advantage computed from the mean score of its ``M`` images against the
 parent's other critiques (``Node.adv_txt``), while each image is trained
 against the other images of the *same* critique (``Node.adv``). A "looks good"
 critique is a single leaf (its followers would all be the parent's image).
+
+``context_mode`` decides what a refinement round conditions on. ``"full"`` (the
+default, as above) keeps the whole chain: prompt, draft, every critique and
+every image so far. ``"mdp"`` rebuilds the context each round from the prompt
+and the *latest* image only (``<prefix><latest image><im_end>\nSelf-reflect:``),
+i.e. every round has exactly round 1's format, with the latest image standing in
+for the draft; the critique of round k is also generated from that compact
+context. Round 1 is identical in both modes. Training: with "full" a leaf's row
+holds its ancestors' segments (trained along the first-born line); with "mdp"
+every node's sequence is its own compact context, so each node gets its own row
+training only its own segment (``training_nodes`` / ``build_training_rows``).
+
+Chain mode (``chain_siblings = B > 0``, training rollouts only, i.e. ``run``
+without an explicit ``branch``): instead of fanning out at every round, each
+draft grows a single chain (one child per round, each under its own frozen
+critique) up to a target round ``k*`` drawn from 1..D per draft (uniformly, or
+with ``chain_round_weights``)
+(D = ``len(branch) - 1``), and only at ``k*`` gets ``B`` siblings sharing the
+chain's history and that round's critique; the siblings are leaves. Cost per
+draft is (k* - 1) + B images instead of a full tree, and over many steps every
+depth gets a clean sibling group. A chain that stops earlier (its image passes
+every question, or a "looks good" critique) simply has nothing to fix there.
+Chain nodes before ``k*`` are alone in their group, so their advantage is 0
+(they keep the KL term, like a lone draft).
 """
 
 import contextlib
@@ -84,6 +108,15 @@ class RolloutConfig:
     # KIND_NONE: build_training_rows puts them in the loss with advantage 0
     # (KL anchor only). The fixed reflect_splice template stays KIND_NONE.
     anchor_critiques: bool = False
+    # "full": refine on the whole chain so far; "mdp": prompt + latest image only
+    # (see the module docstring).
+    context_mode: str = "full"
+    # Chain mode for training rollouts: >0 = B siblings at one random round per
+    # draft, single children before it (see the module docstring); 0 = full tree.
+    chain_siblings: int = 0
+    # Chain mode: relative weight of each round 1..D as the branch round k*
+    # (None = uniform). E.g. (1, 3): depth 2 gets three times the groups of depth 1.
+    chain_round_weights: Optional[Sequence[float]] = None
 
     @property
     def num_rounds(self) -> int:
@@ -144,6 +177,7 @@ class Node:
     critique_fallback: bool = False      # hybrid: policy critique kept saying "looks good", used oracle
     critique_idx: int = 0                # which of the parent's critiques this node refines under
     critique_leader: bool = True         # owns the critique's sampled tokens (trains them)
+    branch_round: int = 0                # chain mode: the round where this draft's chain branches
     children: List["Node"] = field(default_factory=list)
     # Filled in by the trainer. per_question is set once the image is scored
     # (critique_fn scores parents mid-rollout; score_tree does the rest).
@@ -154,6 +188,7 @@ class Node:
     reward_txt: float = 0.0              # critique-level reward (--critique_break_weight)
     adv: float = 0.0                     # advantage of the image tokens
     adv_txt: float = 0.0                 # advantage of the reflection tokens (== adv unless M > 1)
+    kl_scale: float = 1.0                # multiplies kl_coef on this node's tokens (frozen rounds: > 1)
 
     def ancestors(self) -> List["Node"]:
         chain, n = [], self
@@ -210,11 +245,23 @@ class TreeRollout:
         self.image_splice = self._encode(f"\n<im_start><S{cfg.scale}>")
         self.image_proc = LogitsProcessorList([ImageVocabOnly(self.img_start, self.img_end)])
         self.text_proc = LogitsProcessorList([NoImageVocab(self.img_start, self.img_end)])
+        if cfg.context_mode not in ("full", "mdp"):
+            raise ValueError(f"context_mode must be 'full' or 'mdp', got {cfg.context_mode!r}")
         if SCALE_SEQ_LEN[cfg.scale] != cfg.gen_seq_len:
             raise ValueError(f"scale {cfg.scale} implies {SCALE_SEQ_LEN[cfg.scale]} "
                              f"image tokens, got gen_seq_len={cfg.gen_seq_len}")
 
     # -- helpers -------------------------------------------------------------
+
+    def _state(self, n: Node):
+        """(tokens, kinds) a refinement of ``n`` (or ``n``'s critique) conditions on.
+        "full": ``n``'s whole sequence. "mdp": the prompt prefix + ``n``'s image as
+        an untrained draft, the same layout as a round-0 node."""
+        if self.cfg.context_mode == "full":
+            return n.seq, n.kinds
+        p = n.ancestors()[0].seg_start              # every sequence starts with the prompt prefix
+        img = [self.img_start + c for c in n.codes]
+        return n.seq[:p] + img, [KIND_NONE] * (p + len(img))
 
     def _encode(self, text: str) -> List[int]:
         return self.tok(text, add_special_tokens=False).input_ids
@@ -309,7 +356,7 @@ class TreeRollout:
             warnings.warn("sample_critiques called with reflect_sample=False: critiques are "
                           "greedy, so re-sampling a 'looks good' critique cannot change it.")
             self._warned_greedy_critiques = True
-        rows = [n.seq + self.reflect_splice for n in parents]
+        rows = [self._state(n)[0] + self.reflect_splice for n in parents]
         refl = self._sample_reflections(model, rows)
         return [self.tok.decode(r, skip_special_tokens=True).strip() for r in refl]
 
@@ -323,17 +370,18 @@ class TreeRollout:
         module docstring). ``sample_fn(nodes) -> [text]`` draws one policy
         reflection per node, for critique sources that want the frozen
         policy's own text."""
+        chain = branch is None and self.cfg.chain_siblings > 0
         branch = list(branch or self.cfg.branch)
         was_training = model.training
         model.eval()
         try:
             with self.sampling_context:
-                return self._run(model, prompts, branch, critique_fn)
+                return self._run(model, prompts, branch, critique_fn, chain)
         finally:
             if was_training:
                 model.train()
 
-    def _run(self, model, prompts, branch, critique_fn=None) -> RolloutBatch:
+    def _run(self, model, prompts, branch, critique_fn=None, chain=False) -> RolloutBatch:
         # Round 0: drafts.
         roots: List[Node] = []
         for p_idx, p in enumerate(prompts):
@@ -347,6 +395,20 @@ class TreeRollout:
             n.seq.extend(img)
             n.kinds.extend([KIND_IMG] * len(img))
             n.codes = [t - self.img_start for t in img]
+        depth = len(branch) - 1
+        if chain and depth >= 1:
+            # One target round per draft; the trainer seeds torch per (step, rank).
+            w = self.cfg.chain_round_weights
+            if w is None:
+                ks = torch.randint(1, depth + 1, (len(roots),)).tolist()
+            else:
+                if len(w) != depth or min(w) < 0 or sum(w) <= 0:
+                    raise ValueError(f"chain_round_weights {list(w)} needs {depth} non-negative "
+                                     f"weights (one per round), not all zero")
+                ks = (torch.multinomial(torch.tensor(w, dtype=torch.float), len(roots),
+                                        replacement=True) + 1).tolist()
+            for n, k in zip(roots, ks):
+                n.branch_round = k
 
         nodes_by_round = [roots]
         leaves: List[Node] = []
@@ -354,6 +416,10 @@ class TreeRollout:
         for k in range(1, len(branch)):
             live = [n for n in level if not n.looks_good]
             leaves.extend(n for n in level if n.looks_good)
+            if chain:
+                # Past its branch round a chain is finished: its nodes are leaves.
+                leaves.extend(n for n in live if k > n.branch_round)
+                live = [n for n in live if k <= n.branch_round]
             crits: List[Optional[Critique]] = [None] * len(live)
             if critique_fn is not None and live:
                 crits = list(critique_fn(live, prompts, lambda nodes: self.sample_critiques(model, nodes)))
@@ -377,15 +443,18 @@ class TreeRollout:
                     splice = splice + crit_ids
                     splice_kinds = splice_kinds + [
                         KIND_CRIT if self.cfg.anchor_critiques else KIND_NONE] * len(crit_ids)
-                for g in range(branch[k]):
-                    seq = n.seq + splice
-                    kinds = n.kinds + splice_kinds
+                base_seq, base_kinds = self._state(n)
+                n_kids = branch[k] if not chain else (self.cfg.chain_siblings if k == n.branch_round else 1)
+                for g in range(n_kids):
+                    seq = base_seq + splice
+                    kinds = base_kinds + splice_kinds
                     child = Node(prompt_idx=n.prompt_idx, round=k, parent=n, first_born=(g == 0),
                                  seq=seq, kinds=kinds, seg_start=len(seq), sibling_idx=g,
                                  critique_idx=g, teacher_forced=crit is not None,
                                  reflection=crit.text if crit is not None else "",
                                  critique_source=crit.source if crit is not None else "",
-                                 critique_fallback=crit.fallback if crit is not None else False)
+                                 critique_fallback=crit.fallback if crit is not None else False,
+                                 branch_round=n.branch_round)
                     n.children.append(child)
                     children.append(child)
             if not children:
@@ -476,12 +545,25 @@ class TreeRollout:
 
     # -- tensors for training ---------------------------------------------------
 
+    def training_nodes(self, batch: RolloutBatch) -> List[Node]:
+        """The nodes that each get one training row (``build_training_rows``).
+        "full": the leaves; a leaf's row trains its ancestors' segments along the
+        first-born line. "mdp": every node that owns sampled tokens (a "looks
+        good" node under a frozen critique owns none); its row trains only its
+        own segment, since its sequence is its own compact context."""
+        if self.cfg.context_mode == "mdp":
+            return [n for n in batch.all_nodes()
+                    if any(k != KIND_NONE for k in n.kinds[n.seg_start:])]
+        return list(batch.leaves)
+
     def build_training_rows(self, leaves: List[Node], reflect_token_weight: float,
                             train_drafts: bool = True, train_images: bool = True,
                             image_adv_scale: float = 1.0, critique_anchor_weight: float = 1.0):
-        """Right-padded tensors for a list of leaves.
+        """Right-padded tensors for the nodes of ``training_nodes`` (leaves in
+        "full" context mode).
 
-        Returns dict(input_ids, attention_mask, train_mask, pos_kind, adv, weight);
+        Returns dict(input_ids, attention_mask, train_mask, pos_kind, adv, weight,
+        kl_scale, round);
         adv / weight are per position (zero outside trained segments).
         ``train_drafts=False`` leaves the round-0 image out of the train mask:
         a draft with advantage 0 would otherwise still get the KL term, which
@@ -495,7 +577,13 @@ class TreeRollout:
         0 and weight ``critique_anchor_weight`` whatever ``train_drafts`` /
         ``train_images`` say: they sit in the parent's segment, so each
         critique is anchored once, through the first-born chain.
+        ``context_mode="mdp"``: each element is a node, not a leaf; its sequence already holds the whole context it was
+        generated from, so the row trains only the node's own segment. The
+        frozen critique a node was refined under sits just before that segment;
+        under ``anchor_critiques`` the first-born child anchors it, so a critique
+        shared by several siblings is still anchored once.
         """
+        own_segment_only = self.cfg.context_mode == "mdp"
         width = max(len(n.seq) for n in leaves)
         B = len(leaves)
         input_ids = torch.full((B, width), self.pad_id, dtype=torch.long)
@@ -504,6 +592,8 @@ class TreeRollout:
         pos_kind = torch.zeros((B, width), dtype=torch.long)
         adv = torch.zeros((B, width), dtype=torch.float32)
         weight = torch.zeros((B, width), dtype=torch.float32)
+        kl_scale = torch.ones((B, width), dtype=torch.float32)   # per-token multiplier of kl_coef
+        rnd = torch.zeros((B, width), dtype=torch.long)          # round of the node owning the token
         for i, leaf in enumerate(leaves):
             L = len(leaf.seq)
             input_ids[i, :L] = torch.tensor(leaf.seq, dtype=torch.long)
@@ -511,6 +601,13 @@ class TreeRollout:
             pos_kind[i, :L] = torch.tensor(leaf.kinds, dtype=torch.long)
             trained = set(leaf.trained_rounds())
             chain = leaf.ancestors()
+            if own_segment_only:
+                trained, chain = {leaf.round}, [leaf]
+                if leaf.first_born:
+                    for pos in range(leaf.seg_start):
+                        if leaf.kinds[pos] == KIND_CRIT:
+                            train_mask[i, pos] = True
+                            weight[i, pos] = critique_anchor_weight
             for j, node in enumerate(chain):
                 if node.round not in trained:
                     continue
@@ -529,7 +626,10 @@ class TreeRollout:
                     if kind == KIND_NONE or skip_own or (kind == KIND_IMG and not train_images):
                         continue
                     train_mask[i, pos] = True
+                    kl_scale[i, pos] = node.kl_scale
+                    rnd[i, pos] = node.round
                     adv[i, pos] = node.adv_txt if kind == KIND_TXT else node.adv * image_adv_scale
                     weight[i, pos] = reflect_token_weight if kind == KIND_TXT else 1.0
         return dict(input_ids=input_ids, attention_mask=attention_mask,
-                    train_mask=train_mask, pos_kind=pos_kind, adv=adv, weight=weight)
+                    train_mask=train_mask, pos_kind=pos_kind, adv=adv, weight=weight,
+                    kl_scale=kl_scale, round=rnd)
