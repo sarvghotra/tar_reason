@@ -124,6 +124,10 @@ class RolloutConfig:
     # Chain mode: relative weight of each round 1..D as the branch round k*
     # (None = uniform). E.g. (1, 3): depth 2 gets three times the groups of depth 1.
     chain_round_weights: Optional[Sequence[float]] = None
+    # Image tokens are sampled with the LoRA adapter off (the base model draws every draft and
+    # refinement, in training and validation); the adapter only writes critiques. This is the
+    # "split" deployment, and it rules out any drift of the image pathway.
+    base_images: bool = False
 
     @property
     def num_rounds(self) -> int:
@@ -301,6 +305,11 @@ class TreeRollout:
 
     @torch.no_grad()
     def _sample_images(self, model, rows: List[List[int]]) -> List[List[int]]:
+        with (model.disable_adapter() if self.cfg.base_images else contextlib.nullcontext()):
+            return self._sample_images_as_is(model, rows)
+
+    @torch.no_grad()
+    def _sample_images_as_is(self, model, rows: List[List[int]]) -> List[List[int]]:
         out = []
         for start in range(0, len(rows), self.cfg.gen_batch_size):
             chunk = rows[start:start + self.cfg.gen_batch_size]

@@ -276,6 +276,12 @@ def parse_args():
                         "score), trained with cross-entropy. Image tokens stay in the loss with advantage 0 "
                         "(KL anchor, --kl_coef_img). Needs --context_mode mdp and --reward_kind pixel. "
                         "--branch[0] = drafts per prompt; --critique_source / --chain_siblings are unused.")
+    p.add_argument("--base_images", action=argparse.BooleanOptionalAction, default=False,
+                   help="--critic_sft: sample every image (drafts, refinements; training and validation) "
+                        "with the LoRA adapter off, so the base model draws and the adapter only writes "
+                        "critiques (the 'split' deployment). The image pathway cannot drift, so no image "
+                        "row is trained: the step holds the critique targets only (--kl_coef_img, "
+                        "--sft_anchor_refines are unused). Turns --merged_rollout off.")
     p.add_argument("--sft_coef", type=float, default=1.0,
                    help="--critic_sft: cross-entropy coefficient on the critique target tokens.")
     p.add_argument("--sft_test_refines", type=int, default=8,
@@ -1151,6 +1157,9 @@ def _sft_critic_rollout(model, ro: TreeRollout, prompts, reward, args):
     stats["am_1"] += sum(n.am for n in depth1)
     stats["delta_am_1"] += sum(n.am - n.parent.am for n in depth1)
     stats["images"] += len(roots) + len(depth1) + len(tests0) + len(tests1)
+    if args.base_images:
+        # The base model drew every image: nothing to anchor, only the critique targets train.
+        return labels0 + labels1, stats
     return roots + depth1 + anchors0 + anchors1 + labels0 + labels1, stats
 
 
@@ -1481,6 +1490,7 @@ def main():
         images_per_critique=args.images_per_critique,
         anchor_critiques=args.anchor_critiques,
         context_mode=args.context_mode, chain_siblings=args.chain_siblings,
+        base_images=args.base_images,
         chain_round_weights=([float(x) for x in args.chain_round_weights.split(",")]
                              if args.chain_round_weights else None))
     args.adv_rounds = ({int(x) for x in args.adv_rounds.split(",")} if args.adv_rounds else None)
@@ -1499,7 +1509,13 @@ def main():
         "--anchor_critiques needs frozen critiques (--critique_source oracle | hybrid)"
     assert args.images_per_critique == 1 or args.critique_source == "policy", \
         "--images_per_critique > 1 needs sampled critiques (--critique_source policy)"
+    assert not args.base_images or args.critic_sft, \
+        "--base_images needs --critic_sft (the GRPO modes train the image tokens the adapter sampled)"
     rollout = TreeRollout(tokenizer, rcfg, image_start_id, num_image_tokens, device)
+    if args.base_images and args.merged_rollout:
+        rank0_print("--merged_rollout disabled: --base_images samples images with the adapter off, "
+                    "which peft would unmerge on the fly.")
+        args.merged_rollout = False
     if args.merged_rollout:
         if args.reward_kind != "pixel":
             rank0_print("--merged_rollout disabled: the latent reward runs the policy with "
@@ -1570,6 +1586,9 @@ def main():
         assert args.context_mode == "mdp" and args.reward_kind == "pixel", \
             "--critic_sft needs --context_mode mdp and --reward_kind pixel"
         assert args.sft_test_refines >= 1 and args.sft_anchor_refines >= 0
+        rank0_print(f"critic_sft: base_images={args.base_images} "
+                    + ("(adapter off for every sampled image; image rows not trained)" if args.base_images
+                       else "(images sampled with the adapter; KL anchor on image rows)"))
         rank0_print(f"critic_sft: sft_coef={args.sft_coef} test_refines={args.sft_test_refines} "
                     f"hurt_margin={args.sft_hurt_margin} anchor_refines={args.sft_anchor_refines} "
                     f"drafts/prompt={branch[0]} fail_threshold={args.oracle_fail_threshold}")
