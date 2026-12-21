@@ -200,6 +200,7 @@ class Node:
     adv: float = 0.0                     # advantage of the image tokens
     adv_txt: float = 0.0                 # advantage of the reflection tokens (== adv unless M > 1)
     kl_scale: float = 1.0                # multiplies kl_coef on this node's tokens (frozen rounds: > 1)
+    sup_cls: Optional[List[int]] = None  # --critic_sft label rows: class of each target token (sup_classes.py)
 
     def ancestors(self) -> List["Node"]:
         chain, n = [], self

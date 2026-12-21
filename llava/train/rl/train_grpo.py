@@ -55,6 +55,7 @@ from llava.train.rl.oracle_critique import SKILL_ORDER, oracle_critique
 from llava.train.rl.pixel_reward import PixelVQAReward
 from llava.train.rl.reward import ANSWER_SUFFIXES, RewardConfig, TarLatentVQAReward, geometric_mean
 from llava.train.rl.rollout import Critique, LOOKS_GOOD_RE, Node, RolloutBatch, RolloutConfig, TreeRollout
+from llava.train.rl.sup_classes import SUP_CLASSES, sup_class_metrics, target_classes
 
 # Per-skill stats buckets; questions with any other skill tag land in "other".
 # The extra tags come from the GenEval2-style prompt-mix sets (GenEval2 itself
@@ -1074,9 +1075,11 @@ def _sft_critic_rollout(model, ro: TreeRollout, prompts, reward, args):
             ids = ro._encode(" " + text) + [im_end_id]
         else:
             ids = ro._encode(" " + text + "\n") + [ro.im_start_tok]
+        p = prompts[n.prompt_idx]
         return Node(prompt_idx=n.prompt_idx, round=n.round + 1, parent=n, first_born=False,
                     seq=head + ids, kinds=[KIND_NONE] * len(head) + [KIND_SUP] * len(ids),
-                    seg_start=len(head), teacher_forced=True, reflection=text, critique_source="label")
+                    seg_start=len(head), teacher_forced=True, reflection=text, critique_source="label",
+                    sup_cls=target_classes(ro.tok, text, ids, p["vqa_list"], p["skills"], n.per_question, thr))
 
     def label_level(nodes, tests_of, greedy, d):
         """Label every image of one depth; returns the label rows and the anchor refinements."""
@@ -1214,6 +1217,16 @@ def train_on_tree(model, rollout: TreeRollout, batch: Optional[RolloutBatch], ar
     sup_denom = max(w_sup, 1.0)
     metric_denom = max(w_total, 1.0)
     n_tokens = int(sum(r["train_mask"].sum() for r in rows))
+    # --critic_sft: class of every supervised target token (sup_classes.py), -1 elsewhere; row i of a
+    # micro-batch is its i-th node. Logging only (ce_<class>).
+    cls_maps = []
+    for m, r in zip(micro, rows):
+        cm = torch.full(r["input_ids"].shape, -1, dtype=torch.long)
+        for i, n in enumerate(m):
+            if n.sup_cls:
+                cm[i, n.seg_start:n.seg_start + len(n.sup_cls)] = torch.tensor(n.sup_cls, dtype=torch.long)
+        cls_maps.append(cm)
+    cls_sum, cls_n, sup_n = [0.0] * len(SUP_CLASSES), [0] * len(SUP_CLASSES), 0
 
     # Reference log-probs (adapters off) are fixed for the whole step.
     model.eval()
@@ -1242,6 +1255,17 @@ def train_on_tree(model, rollout: TreeRollout, batch: Optional[RolloutBatch], ar
             adv = r["adv"].to(device)[:, 1:][sel]
             weight = r["weight"].to(device)[:, 1:][sel]
             kinds = pk[:, 1:][sel]
+            if epoch == 0 and nodes is not None:
+                # Cross-entropy per class before this step's update.
+                cs = cls_maps[i].to(device)[:, 1:][sel]
+                nll = -old_logps[i].float()
+                sup_n += int((kinds == KIND_SUP).sum())
+                for c in range(len(SUP_CLASSES)):
+                    mk = cs == c
+                    k = int(mk.sum())
+                    if k:
+                        cls_sum[c] += float(nll[mk].sum())
+                        cls_n[c] += k
             loss, metrics = grpo_loss(logp, old_logps[i], ref_logps[i], adv, weight, kinds, denom, gcfg,
                                       kl_scale=token_kl_scale(r["kl_scale"].to(device)[:, 1:][sel], kinds, args),
                                       rounds=r["round"].to(device)[:, 1:][sel],
@@ -1278,6 +1302,12 @@ def train_on_tree(model, rollout: TreeRollout, batch: Optional[RolloutBatch], ar
     ce, kl_sup = agg.pop("ce_sup_part", 0.0), agg.pop("kl_sup_part", 0.0)
     agg["ce_sup"] = ce / w_sup if w_sup > 0 else 0.0
     agg["kl_sup"] = kl_sup / w_sup if w_sup > 0 else 0.0
+    if nodes is not None:
+        # Sums, not means: the ranks' sums are averaged and sup_class_metrics takes the ratios.
+        for c, name in enumerate(SUP_CLASSES):
+            agg[f"supcls_sum_{name}"] = cls_sum[c]
+            agg[f"supcls_n_{name}"] = float(cls_n[c])
+        agg["supcls_n_all"] = float(sup_n)
     agg["train_tokens"] = n_tokens
     return agg
 
@@ -1676,7 +1706,8 @@ def main():
             t3 = time.time()
             if step % args.logging_steps == 0:
                 metrics = sft_critic_metrics(reduce_sum(sft_sums, device))
-                metrics.update({f"train/{k}": v for k, v in reduce_mean(train_metrics, device).items()})
+                metrics.update({f"train/{k}": v
+                                for k, v in sup_class_metrics(reduce_mean(train_metrics, device)).items()})
                 metrics.update({"time/rollout": t1 - t0, "time/train": t3 - t1,
                                 "train/lr": scheduler.get_last_lr()[0], "train/epoch_frac":
                                 step * args.prompts_per_gpu / max(train_ds.per_epoch(), 1)})
