@@ -37,6 +37,7 @@ import math
 import os
 import shutil
 import sys
+import threading
 import time
 from typing import Dict, List, Optional
 
@@ -50,7 +51,7 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from llava.train.rl.dataset import GenEval2PromptDataset
-from llava.train.rl.grpo import KIND_IMG, KIND_SUP, GRPOConfig, grpo_loss, masked_token_logprobs, normalize_groups
+from llava.train.rl.grpo import KIND_IMG, KIND_NONE, KIND_SUP, GRPOConfig, grpo_loss, masked_token_logprobs, normalize_groups
 from llava.train.rl.oracle_critique import SKILL_ORDER, oracle_critique
 from llava.train.rl.pixel_reward import PixelVQAReward
 from llava.train.rl.reward import ANSWER_SUFFIXES, RewardConfig, TarLatentVQAReward, geometric_mean
@@ -96,6 +97,11 @@ def parse_args():
     p.add_argument("--reflect_top_k", type=int, default=0)
     p.add_argument("--reflect_top_p", type=float, default=0.95)
     p.add_argument("--gen_batch_size", type=int, default=16)
+    p.add_argument("--fast_sampler", action=argparse.BooleanOptionalAction, default=False,
+                   help="Sample images and critiques with CUDA-graph decoding (fast_sampler.py) instead "
+                        "of HF generate: same distributions, no per-token host work.")
+    p.add_argument("--fast_detok", action=argparse.BooleanOptionalAction, default=False,
+                   help="--reward_kind pixel: CUDA-graph decoding in the AR de-tokenizer (fast_detok.py).")
     p.add_argument("--merged_rollout", action=argparse.BooleanOptionalAction, default=True,
                    help="Sample with the LoRA merged into the base weights (restored exactly "
                         "from a snapshot afterwards): ~1.7x faster generate than peft's "
@@ -250,6 +256,9 @@ def parse_args():
     p.add_argument("--eval_oracle", action=argparse.BooleanOptionalAction, default=False,
                    help="Also validate with oracle critiques (val_oracle/*): the refiner's "
                         "fix/break rates under a correct critique, independent of the critic.")
+    p.add_argument("--eval_oracle_once", action=argparse.BooleanOptionalAction, default=False,
+                   help="Run the --eval_oracle pass at step 0 only. With --base_images every image is "
+                        "sampled with the adapter off, so val_oracle/* cannot change after step 0.")
     # GRPO
     p.add_argument("--group", default="parent", choices=["parent", "prompt"],
                    help="Normalise refinement rewards among siblings (parent) or all "
@@ -283,6 +292,18 @@ def parse_args():
                         "critiques (the 'split' deployment). The image pathway cannot drift, so no image "
                         "row is trained: the step holds the critique targets only (--kl_coef_img, "
                         "--sft_anchor_refines are unused). Turns --merged_rollout off.")
+    p.add_argument("--depth0_cache", default=None,
+                   help="--critic_sft --base_images: directory written by precompute_depth0.py. Prompts found "
+                        "there take their draft, its scores and the scores of its test refinements from the "
+                        "cache instead of sampling them (with the adapter off none of these depend on the "
+                        "training); the policy's critique, the depth-1 image and its tests stay online. "
+                        "Prompts missing from the cache are sampled as usual.")
+    p.add_argument("--overlap_scoring", action=argparse.BooleanOptionalAction, default=False,
+                   help="--critic_sft: score each batch of images (de-tokenizer on a side CUDA stream, judge "
+                        "requests on threads) while the policy samples the critiques that do not need "
+                        "those scores (the greedy critique of every draft and of every depth-1 image). "
+                        "Experimental: with --fast_sampler --fast_detok it hung on torch 2.1 (Mila A100, "
+                        "2026-12-19), and it saved under 1%% of a rollout (critiques are ~10 s of it).")
     p.add_argument("--sft_coef", type=float, default=1.0,
                    help="--critic_sft: cross-entropy coefficient on the critique target tokens.")
     p.add_argument("--sft_test_refines", type=int, default=8,
@@ -980,11 +1001,11 @@ SFT_STAT_KEYS = ("n_0", "n_1", "am_0", "am_1", "delta_am_1", "pass_0", "pass_1",
                  "critique_0", "critique_1", "fail_0", "fail_1", "oracle_gain_0", "oracle_gain_1",
                  "critic_stop_0", "critic_stop_1", "stop_on_stop_0", "stop_on_stop_1",
                  "stop_on_critique_0", "stop_on_critique_1", "chain_resampled", "chain_fallback",
-                 "target_tokens", "images")
+                 "target_tokens", "images", "images_cached", "t_img", "t_critic", "t_score_wait")
 
 
 @torch.no_grad()
-def sft_critic_rollout(model, rollout: TreeRollout, prompts: List[Dict], reward, args):
+def sft_critic_rollout(model, rollout: TreeRollout, prompts: List[Dict], reward, args, epoch: int = 0):
     """One step of supervised critic training (--critic_sft). Per draft, always a depth-2 chain:
 
         draft -> [the policy's own critique] -> depth-1 image
@@ -1006,45 +1027,170 @@ def sft_critic_rollout(model, rollout: TreeRollout, prompts: List[Dict], reward,
     Returns (training nodes, stat sums). Training nodes: the label rows (critique targets), and as KL
     anchors of the image pathway (advantage 0) every draft, every depth-1 image and the first
     --sft_anchor_refines test refinements of each labelled image.
+
+    ``epoch`` (of this rank's prompt stream) picks the cached draft of a prompt (--depth0_cache).
     """
     was_training = model.training
     model.eval()
     try:
         with rollout.sampling_context:
-            return _sft_critic_rollout(model, rollout, prompts, reward, args)
+            return _sft_critic_rollout(model, rollout, prompts, reward, args, epoch)
     finally:
         if was_training:
             model.train()
 
 
-def _sft_critic_rollout(model, ro: TreeRollout, prompts, reward, args):
+def _fails(n: Node, thr: float) -> bool:
+    return not all(q >= thr for q in n.per_question)
+
+
+def _oracle_text(n: Node, prompts, thr: float) -> str:
+    p = prompts[n.prompt_idx]
+    return oracle_critique(p["vqa_list"], p["skills"], n.per_question, thr)
+
+
+def _refine(model, ro: TreeRollout, parents, texts, source):
+    """One refined image per (parent, critique text); the critique is spliced untrained."""
+    kids = []
+    for n, t in zip(parents, texts):
+        base_seq, _ = ro._state(n)
+        seq = base_seq + ro.reflect_splice + ro._encode(" " + t) + ro.image_splice
+        kids.append(Node(prompt_idx=n.prompt_idx, round=n.round + 1, parent=n, first_born=False,
+                         seq=seq, kinds=[KIND_NONE] * len(seq), seg_start=len(seq),
+                         teacher_forced=True, reflection=t, critique_source=source))
+    if kids:
+        for c, img in zip(kids, ro._sample_images(model, [c.seq for c in kids])):
+            c.seq.extend(img)
+            c.kinds.extend([KIND_IMG] * len(img))
+            c.codes = [t - ro.img_start for t in img]
+    return kids
+
+
+def _make_roots(ro: TreeRollout, prompts, drafts: int) -> List[Node]:
+    roots = []
+    for p_idx, p in enumerate(prompts):
+        prefix = ro.make_prefix(p["prompt"])
+        for g in range(drafts):
+            roots.append(Node(prompt_idx=p_idx, round=0, parent=None, first_born=(g == 0),
+                              seq=list(prefix), kinds=[KIND_NONE] * len(prefix), seg_start=len(prefix)))
+    return roots
+
+
+def _set_image(n: Node, ro: TreeRollout, img_tokens: List[int]):
+    n.seq.extend(img_tokens)
+    n.kinds.extend([KIND_IMG] * len(img_tokens))
+    n.codes = [t - ro.img_start for t in img_tokens]
+
+
+def _oracle_tests(model, ro: TreeRollout, nodes, prompts, thr: float, R: int):
+    """R refinements of every node under its oracle critique (the "does refining help" test)."""
+    return _refine(model, ro, [n for n in nodes for _ in range(R)],
+                   [_oracle_text(n, prompts, thr) for n in nodes for _ in range(R)], "oracle")
+
+
+class _AsyncScore:
+    """score_nodes on a background thread (--overlap_scoring); ``wait()`` joins it. Inline otherwise."""
+
+    _pool = None
+
+    def __init__(self, nodes, prompts, reward, overlap: bool):
+        self.fut = None
+        if overlap and nodes:
+            from concurrent.futures import ThreadPoolExecutor
+            if _AsyncScore._pool is None:
+                _AsyncScore._pool = ThreadPoolExecutor(max_workers=1)
+            self.fut = _AsyncScore._pool.submit(score_nodes, nodes, prompts, reward)
+        else:
+            score_nodes(nodes, prompts, reward)
+
+    def wait(self):
+        if self.fut is not None:
+            self.fut.result()
+
+
+class Depth0Cache:
+    """Drafts, their scores and their test refinements' scores, from precompute_depth0.py.
+
+    Records are keyed by ``prompt_key`` (prompt text + questions). A prompt with K cached drafts
+    uses draft ``(epoch + j) % K`` in epoch ``epoch`` (j: a per-prompt offset), so a resumed job
+    makes the same choice. The cache must have been built with this run's judge settings:
+    --oracle_fail_threshold (it picks the oracle critique the tests refine under),
+    --reward_scorings, and at least --sft_test_refines tests per failing draft.
+    """
+
+    def __init__(self, path: str, args):
+        import glob
+        import gzip
+        with open(os.path.join(path, "meta.json")) as f:
+            self.meta = json.load(f)
+        m = self.meta
+        assert abs(m["oracle_fail_threshold"] - args.oracle_fail_threshold) < 1e-9, \
+            f"depth0 cache built with oracle_fail_threshold {m['oracle_fail_threshold']}"
+        assert m["reward_scorings"] == args.reward_scorings, \
+            f"depth0 cache built with reward_scorings {m['reward_scorings']}"
+        assert m["sft_test_refines"] >= args.sft_test_refines, \
+            f"depth0 cache has {m['sft_test_refines']} tests per draft, the run needs {args.sft_test_refines}"
+        self.R = args.sft_test_refines
+        self.records: Dict[str, List[dict]] = {}
+        for fn in sorted(glob.glob(os.path.join(path, "shard_*.jsonl.gz"))):
+            with gzip.open(fn, "rt") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        r = json.loads(line)
+                    except json.JSONDecodeError:   # a shard cut short by a time limit
+                        break
+                    self.records.setdefault(r["key"], []).append(r)
+        for recs in self.records.values():
+            recs.sort(key=lambda r: r["draft"])
+        rank0_print(f"depth0 cache {path}: {sum(len(v) for v in self.records.values())} drafts "
+                    f"of {len(self.records)} prompts")
+
+    def get(self, p: Dict, epoch: int) -> Optional[dict]:
+        recs = self.records.get(prompt_key(p))
+        if not recs:
+            return None
+        j = int(prompt_key(p)[:8], 16)
+        return recs[(epoch + j) % len(recs)]
+
+
+def prompt_key(p: Dict) -> str:
+    import hashlib
+    blob = json.dumps([p["prompt"], [list(qa) for qa in p["vqa_list"]]], ensure_ascii=False)
+    return hashlib.sha1(blob.encode()).hexdigest()[:20]
+
+
+class _CachedTest:
+    """A test refinement known only by its score (from a Depth0Cache)."""
+
+    def __init__(self, am: float):
+        self.am = am
+
+
+def _sft_critic_rollout(model, ro: TreeRollout, prompts, reward, args, epoch: int = 0):
     from llava.train.rl.oracle_critique import NO_ISSUE_CRITIQUE
-    from llava.train.rl.grpo import KIND_NONE, KIND_SUP
+    from llava.train.rl.grpo import KIND_SUP
     thr, R = args.oracle_fail_threshold, args.sft_test_refines
+    overlap = getattr(args, "overlap_scoring", False)
+    cache: Optional[Depth0Cache] = getattr(args, "depth0_cache_obj", None)
     stats = {k: 0.0 for k in SFT_STAT_KEYS}
 
+    # Seconds per phase on this rank (time/roll_*): image sampling, critique sampling, and the wait for
+    # scores that nothing overlapped. Generation ends in .tolist(), so the host clock covers the GPU.
+    def timed(key, fn, *a):
+        t0 = time.time()
+        out = fn(*a)
+        stats[key] += time.time() - t0
+        return out
+    sample_images = lambda rows: timed("t_img", ro._sample_images, model, rows)   # noqa: E731
+
     def fails(n):
-        return not all(q >= thr for q in n.per_question)
+        return _fails(n, thr)
 
     def oracle_text(n):
-        p = prompts[n.prompt_idx]
-        return oracle_critique(p["vqa_list"], p["skills"], n.per_question, thr)
-
-    def refine(parents, texts, source):
-        """One refined image per (parent, critique text); the critique is spliced untrained."""
-        kids = []
-        for n, t in zip(parents, texts):
-            base_seq, _ = ro._state(n)
-            seq = base_seq + ro.reflect_splice + ro._encode(" " + t) + ro.image_splice
-            kids.append(Node(prompt_idx=n.prompt_idx, round=n.round + 1, parent=n, first_born=False,
-                             seq=seq, kinds=[KIND_NONE] * len(seq), seg_start=len(seq),
-                             teacher_forced=True, reflection=t, critique_source=source))
-        if kids:
-            for c, img in zip(kids, ro._sample_images(model, [c.seq for c in kids])):
-                c.seq.extend(img)
-                c.kinds.extend([KIND_IMG] * len(img))
-                c.codes = [t - ro.img_start for t in img]
-        return kids
+        return _oracle_text(n, prompts, thr)
 
     def critic_texts(nodes, sample):
         if not nodes:
@@ -1054,7 +1200,7 @@ def _sft_critic_rollout(model, ro: TreeRollout, prompts, reward, args):
         try:
             rows = [ro._state(n)[0] + ro.reflect_splice for n in nodes]
             return [ro.tok.decode(r, skip_special_tokens=True).strip()
-                    for r in ro._sample_reflections(model, rows)]
+                    for r in timed("t_critic", ro._sample_reflections, model, rows)]
         finally:
             ro.cfg.reflect_sample = saved
 
@@ -1104,19 +1250,31 @@ def _sft_critic_rollout(model, ro: TreeRollout, prompts, reward, args):
             stats["target_tokens"] += len(lab.seq) - lab.seg_start
         return out, anchors
 
-    # Depth 0: drafts, scored, and the greedy critic's verdict on each.
-    roots = []
-    for p_idx, p in enumerate(prompts):
-        prefix = ro.make_prefix(p["prompt"])
-        for g in range(ro.cfg.branch[0]):
-            roots.append(Node(prompt_idx=p_idx, round=0, parent=None, first_born=(g == 0),
-                              seq=list(prefix), kinds=[KIND_NONE] * len(prefix), seg_start=len(prefix)))
-    for n, img in zip(roots, ro._sample_images(model, [n.seq for n in roots])):
-        n.seq.extend(img)
-        n.kinds.extend([KIND_IMG] * len(img))
-        n.codes = [t - ro.img_start for t in img]
-    score_nodes(roots, prompts, reward)
-    greedy0 = critic_texts(roots, sample=False)
+    tests_of: Dict[int, List] = {}
+
+    # Depth 0: drafts, scored, and the greedy critic's verdict on each. Cached drafts come with their
+    # scores and their test refinements' scores (--depth0_cache).
+    roots = _make_roots(ro, prompts, ro.cfg.branch[0])
+    cached = set()
+    if cache is not None:
+        assert args.base_images, "--depth0_cache needs --base_images"
+        for n in roots:
+            rec = cache.get(prompts[n.prompt_idx], epoch)
+            if rec is None or not n.first_born:   # one cached draft per prompt
+                continue
+            _set_image(n, ro, [ro.img_start + c for c in rec["codes"]])
+            n.per_question = list(rec["per_question"])
+            n.am = sum(n.per_question) / len(n.per_question)
+            n.gm = geometric_mean(n.per_question)
+            if fails(n):
+                tests_of[id(n)] = [_CachedTest(a) for a in rec["tests_am"][:R]]
+            cached.add(id(n))
+    fresh = [n for n in roots if id(n) not in cached]
+    for n, img in zip(fresh, sample_images([n.seq for n in fresh]) if fresh else []):
+        _set_image(n, ro, img)
+    job = timed("t_score_wait", _AsyncScore, fresh, prompts, reward, overlap)
+    greedy0 = critic_texts(roots, sample=False)   # needs no score
+    timed("t_score_wait", job.wait)
 
     # The chain's own step, for the drafts that fail something: the policy's critique (greedy,
     # re-sampled away from "looks good", then the oracle critique).
@@ -1135,31 +1293,35 @@ def _sft_critic_rollout(model, ro: TreeRollout, prompts, reward, args):
     stats["chain_resampled"] += len(resampled) - len(fallback)
     stats["chain_fallback"] += len(fallback)
     failing0 = [n for n, _ in live]
-    depth1 = refine(failing0, [chain_text[id(n)] or oracle_text(n) for n in failing0], "policy")
+    t0 = time.time()
+    depth1 = _refine(model, ro, failing0, [chain_text[id(n)] or oracle_text(n) for n in failing0], "policy")
     for c in depth1:
         if id(c.parent) in fallback:
             c.critique_source, c.critique_fallback = "oracle", True
-    # Test refinements of the failing drafts under the oracle critique (the "does refining help" test).
-    tests0 = refine([n for n in failing0 for _ in range(R)], [oracle_text(n) for n in failing0 for _ in range(R)], "oracle")
-    score_nodes(depth1 + tests0, prompts, reward)
-    tests_of: Dict[int, List[Node]] = {}
+    # Test refinements of the failing (uncached) drafts under the oracle critique.
+    tests0 = _oracle_tests(model, ro, [n for n in failing0 if id(n) not in cached], prompts, thr, R)
+    stats["t_img"] += time.time() - t0
+    job = timed("t_score_wait", _AsyncScore, depth1 + tests0, prompts, reward, overlap)
+    greedy1 = critic_texts(depth1, sample=False)   # needs no score
+    timed("t_score_wait", job.wait)
     for t in tests0:
         tests_of.setdefault(id(t.parent), []).append(t)
     labels0, anchors0 = label_level(roots, tests_of, greedy0, 0)
 
     # Depth 1: the same for the chain's depth-1 images.
-    greedy1 = critic_texts(depth1, sample=False)
     failing1 = [n for n in depth1 if fails(n)]
-    tests1 = refine([n for n in failing1 for _ in range(R)], [oracle_text(n) for n in failing1 for _ in range(R)], "oracle")
-    score_nodes(tests1, prompts, reward)
+    tests1 = timed("t_img", _oracle_tests, model, ro, failing1, prompts, thr, R)
+    timed("t_score_wait", score_nodes, tests1, prompts, reward)
     for t in tests1:
         tests_of.setdefault(id(t.parent), []).append(t)
     labels1, anchors1 = label_level(depth1, tests_of, greedy1, 1)
 
+    n_cached_tests = sum(len(tests_of.get(i, [])) for i in cached)
     stats["am_0"] += sum(n.am for n in roots)
     stats["am_1"] += sum(n.am for n in depth1)
     stats["delta_am_1"] += sum(n.am - n.parent.am for n in depth1)
-    stats["images"] += len(roots) + len(depth1) + len(tests0) + len(tests1)
+    stats["images"] += len(fresh) + len(depth1) + len(tests0) + len(tests1)
+    stats["images_cached"] += len(cached) + n_cached_tests
     if args.base_images:
         # The base model drew every image: nothing to anchor, only the critique targets train.
         return labels0 + labels1, stats
@@ -1168,7 +1330,8 @@ def _sft_critic_rollout(model, ro: TreeRollout, prompts, reward, args):
 
 def sft_critic_metrics(s: Dict[str, float]) -> Dict[str, float]:
     """Stat sums (all ranks) -> train/ metrics. d = 0: drafts, d = 1: depth-1 images."""
-    m = {"train/target_tokens": s["target_tokens"], "train/images": s["images"]}
+    m = {"train/target_tokens": s["target_tokens"], "train/images": s["images"],
+         "train/images_cached": s["images_cached"]}
     for d in (0, 1):
         n = max(s[f"n_{d}"], 1.0)
         stop_lab = s[f"pass_{d}"] + s[f"hurt_{d}"]
@@ -1181,7 +1344,10 @@ def sft_critic_metrics(s: Dict[str, float]) -> Dict[str, float]:
         m[f"train/critic_stop_{d}"] = s[f"critic_stop_{d}"] / n         # greedy critic says "looks good"
         m[f"train/critic_stop_when_label_stop_{d}"] = s[f"stop_on_stop_{d}"] / max(stop_lab, 1.0)        # want 1
         m[f"train/critic_stop_when_label_critique_{d}"] = s[f"stop_on_critique_{d}"] / max(s[f"critique_{d}"], 1.0)   # want 0
-    m["train/delta_am_1"] = s["delta_am_1"] / max(s["n_1"], 1.0)        # gain of the chain's own step (policy critique)
+    m["train/delta_am_1"] = s["delta_am_1"] / max(s["n_1"], 1.0)
+    ws = dist.get_world_size() if dist.is_initialized() else 1
+    for k in ("t_img", "t_critic", "t_score_wait"):   # mean over ranks
+        m[f"time/roll_{k[2:]}"] = s[k] / ws        # gain of the chain's own step (policy critique)
     m["train/chain_resampled"] = s["chain_resampled"] / max(s["fail_0"], 1.0)
     m["train/chain_fallback"] = s["chain_fallback"] / max(s["fail_0"], 1.0)
     return m
@@ -1368,17 +1534,26 @@ class ImageDecoder:
         self.device = device
         self.cfg_scale = args.cfg_scale
         self.decode_batch = max(1, args.reward_decode_batch)
+        if getattr(args, "fast_detok", False):
+            from llava.train.rl.fast_detok import attach_fast_detok
+            attach_fast_detok(self.tok)
+        # --overlap_scoring decodes on a background thread while the policy samples: a stream of
+        # its own lets the two run on the GPU at the same time.
+        self.stream = torch.cuda.Stream(device=device) if getattr(args, "overlap_scoring", False) else None
 
     @torch.inference_mode()
     def decode_pils(self, codes_list):
         """list of equal-length code lists -> list of PIL images."""
         from PIL import Image
+        import contextlib
         out = []
-        for start in range(0, len(codes_list), self.decode_batch):
-            chunk = codes_list[start:start + self.decode_batch]
-            codes = torch.tensor([list(c) for c in chunk], dtype=torch.long, device=self.device)
-            imgs = self.tok.decode_from_encoder_indices(codes, {"cfg_scale": self.cfg_scale})
-            out.extend(Image.fromarray(im.numpy()) for im in imgs)
+        on_thread = self.stream is not None and threading.current_thread() is not threading.main_thread()
+        with (torch.cuda.stream(self.stream) if on_thread else contextlib.nullcontext()):
+            for start in range(0, len(codes_list), self.decode_batch):
+                chunk = codes_list[start:start + self.decode_batch]
+                codes = torch.tensor([list(c) for c in chunk], dtype=torch.long, device=self.device)
+                imgs = self.tok.decode_from_encoder_indices(codes, {"cfg_scale": self.cfg_scale})
+                out.extend(Image.fromarray(im.numpy()) for im in imgs)   # .cpu() in post_process syncs
         return out
 
     @torch.inference_mode()
@@ -1457,6 +1632,9 @@ def build_latent_reward(args, model, base, tokenizer, image_start_id,
 # ---------------------------------------------------------------------------
 
 def main():
+    import faulthandler
+    import signal
+    faulthandler.register(signal.SIGUSR1, all_threads=True)   # `kill -USR1 <pid>`: every thread's stack
     args = parse_args()
     branch = [int(x) for x in args.branch.split(",") if x.strip()]
     assert len(branch) >= 1 and all(b >= 1 for b in branch), "--branch must be positive ints"
@@ -1542,6 +1720,14 @@ def main():
     assert not args.base_images or args.critic_sft, \
         "--base_images needs --critic_sft (the GRPO modes train the image tokens the adapter sampled)"
     rollout = TreeRollout(tokenizer, rcfg, image_start_id, num_image_tokens, device)
+    if args.fast_sampler:
+        from llava.train.rl.fast_sampler import attach_fast_sampler
+        attach_fast_sampler(rollout, model)
+        rank0_print("fast_sampler: CUDA-graph decoding for images and critiques")
+    args.depth0_cache_obj = None
+    if args.depth0_cache:
+        assert args.critic_sft and args.base_images, "--depth0_cache needs --critic_sft --base_images"
+        args.depth0_cache_obj = Depth0Cache(args.depth0_cache, args)
     if args.base_images and args.merged_rollout:
         rank0_print("--merged_rollout disabled: --base_images samples images with the adapter off, "
                     "which peft would unmerge on the fly.")
@@ -1682,7 +1868,7 @@ def main():
             if args.eval_sampled:
                 out.update(run_validation(model, rollout, reward, rows, args, device, step, None,
                                           prefix=f"val_sampled{tag}/", sample_critic=True))
-            if args.eval_oracle:
+            if args.eval_oracle and (step == 0 or not args.eval_oracle_once):
                 out.update(run_validation(model, rollout, reward, rows, args, device, step, None,
                                           critique_fn=oracle_fn, prefix=f"val_oracle{tag}/"))
         return out
@@ -1699,7 +1885,8 @@ def main():
         t0 = time.time()
         if args.critic_sft:
             # Supervised critic: its own rollout (scoring included), then the usual optimizer step.
-            sft_nodes, sft_sums = sft_critic_rollout(model, rollout, prompts, train_reward, args)
+            epoch = (step - 1) * args.prompts_per_gpu // max(train_ds.per_epoch(), 1)
+            sft_nodes, sft_sums = sft_critic_rollout(model, rollout, prompts, train_reward, args, epoch)
             t1 = time.time()
             train_metrics = train_on_tree(model, rollout, None, args, gcfg, optimizer, scheduler, device,
                                           nodes=sft_nodes)
