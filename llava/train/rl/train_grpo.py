@@ -50,10 +50,10 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
 from llava.train.rl.dataset import GenEval2PromptDataset
-from llava.train.rl.grpo import GRPOConfig, grpo_loss, masked_token_logprobs, normalize_groups
+from llava.train.rl.grpo import KIND_IMG, KIND_SUP, GRPOConfig, grpo_loss, masked_token_logprobs, normalize_groups
 from llava.train.rl.oracle_critique import SKILL_ORDER, oracle_critique
 from llava.train.rl.pixel_reward import PixelVQAReward
-from llava.train.rl.reward import ANSWER_SUFFIXES, RewardConfig, TarLatentVQAReward
+from llava.train.rl.reward import ANSWER_SUFFIXES, RewardConfig, TarLatentVQAReward, geometric_mean
 from llava.train.rl.rollout import Critique, LOOKS_GOOD_RE, Node, RolloutBatch, RolloutConfig, TreeRollout
 
 # Per-skill stats buckets; questions with any other skill tag land in "other".
@@ -117,6 +117,14 @@ def parse_args():
                    help="Decoded images per POST to the reward server.")
     p.add_argument("--reward_decode_batch", type=int, default=8,
                    help="Images de-tokenized per de-tokenizer forward pass.")
+    p.add_argument("--reward_scorings", type=int, default=1,
+                   help="Training rollouts, --reward_kind pixel: score every image this many times "
+                        "(each scoring is an independent de-tokenizer decode + judge pass) and "
+                        "average the per-question probabilities. The AR de-tokenizer samples, so "
+                        "one scoring of a refinement carries a noise sd of ~0.06 against a real "
+                        "sibling sd of ~0.07; 2 scorings halve the noise variance. The averaged "
+                        "probabilities also decide the oracle critique and where a chain ends. "
+                        "Validation always scores once, so it stays comparable across runs.")
     p.add_argument("--draft_reward", default="own", choices=["own", "children", "children_r1"],
                    help="own: a draft is rewarded with its own score. children: with the "
                         "mean final score of its leaves, so it is credited for the outcome "
@@ -160,7 +168,10 @@ def parse_args():
                         "refinements up to a random round k* in 1..len(branch)-1 and gets this many "
                         "siblings at k* (a clean group: same history and critique). 0 = the full tree "
                         "--branch describes. Only branch[0] (drafts per prompt) and len(branch) matter "
-                        "in chain mode. train/chain_{target,groups,flat_groups}_k log the groups per round.")
+                        "in chain mode. train/chain_{target,groups,flat_groups}_k log the groups per round. "
+                        "With --critique_source policy it is the number of sampled critiques at k* (each "
+                        "with --images_per_critique images); the single steps before k* sample one "
+                        "critique and one image, untrained by advantage.")
     p.add_argument("--adv_rounds", default=None,
                    help="Comma-separated rounds (0 = draft) whose tokens get a policy gradient. The "
                         "other rounds stay in the loss with advantage 0, i.e. the KL term alone "
@@ -249,6 +260,33 @@ def parse_args():
                         "keep proportionally small advantages instead of unit scale.")
     p.add_argument("--clip_eps", type=float, default=0.2)
     p.add_argument("--kl_coef", type=float, default=0.01)
+    p.add_argument("--kl_coef_img", type=float, default=None,
+                   help="KL coefficient on the IMAGE tokens (drafts and refinements); the other "
+                        "trained tokens (sampled critiques, anchored critiques) keep --kl_coef. "
+                        "Default: --kl_coef. Larger = a stronger anchor of the image pathway to "
+                        "the reference, e.g. for critic-only training (--image_adv_scale 0), "
+                        "without braking the critique tokens. It multiplies with "
+                        "--frozen_kl_coef's scaling of frozen rounds. Needs --kl_coef > 0. "
+                        "train/kl_img and train/kl_txt log the two KLs.")
+    p.add_argument("--critic_sft", action=argparse.BooleanOptionalAction, default=False,
+                   help="Supervised critic training instead of the GRPO tree (sft_critic_rollout): every "
+                        "draft grows one depth-2 chain under the policy's own critique, and the draft and "
+                        "the depth-1 image are each labelled with the judge's critique (the oracle critique, "
+                        "or 'looks good' when the image passes everything or when refining it lowers the "
+                        "score), trained with cross-entropy. Image tokens stay in the loss with advantage 0 "
+                        "(KL anchor, --kl_coef_img). Needs --context_mode mdp and --reward_kind pixel. "
+                        "--branch[0] = drafts per prompt; --critique_source / --chain_siblings are unused.")
+    p.add_argument("--sft_coef", type=float, default=1.0,
+                   help="--critic_sft: cross-entropy coefficient on the critique target tokens.")
+    p.add_argument("--sft_test_refines", type=int, default=8,
+                   help="--critic_sft: refinements sampled under the oracle critique of every labelled image "
+                        "that fails something, to measure whether refining it helps.")
+    p.add_argument("--sft_hurt_margin", type=float, default=0.03,
+                   help="--critic_sft: label 'looks good' when the mean score gain of the test refinements "
+                        "is below minus this (about one standard error of an 8-image mean).")
+    p.add_argument("--sft_anchor_refines", type=int, default=2,
+                   help="--critic_sft: test refinements per labelled image kept in the loss as KL anchors of "
+                        "the refiner (the chain's own depth-1 image and the draft always are).")
     p.add_argument("--kl_ratio_max", type=float, default=0.0,
                    help="Cap exp(ref_logp - logp) inside the k3 KL estimator at this value "
                         "(grpo.GRPOConfig.kl_ratio_max). 0 = exact k3, unbounded: t4 logged "
@@ -474,6 +512,41 @@ def score_nodes(nodes: List[Node], prompts: List[Dict], reward):
         [n.codes for n in todo], [prompts[n.prompt_idx]["vqa_list"] for n in todo])
     for n, a, g, q in zip(todo, am, gm, pq):
         n.am, n.gm, n.per_question = a, g, list(q)
+
+
+class RepeatedScoringReward:
+    """A reward that scores every image ``k`` times and averages (--reward_scorings).
+
+    Wraps a PixelVQAReward: each scoring de-tokenizes the codes again (the AR
+    de-tokenizer samples, so the pixels differ) and asks the judge again. The
+    per-question probabilities are averaged over the ``k`` scorings; AM and GM
+    are recomputed from the averaged probabilities (AM = the mean of the k AMs).
+    All k * n images go through one ``score_images`` call, so decoding and the
+    judge requests stay pipelined exactly as for a single scoring.
+    """
+
+    def __init__(self, reward, k: int):
+        assert k >= 1
+        self.reward, self.k, self.cfg = reward, k, reward.cfg
+
+    def score_images(self, codes, vqa_lists):
+        codes, vqa_lists = list(codes), list(vqa_lists)
+        n = len(codes)
+        if self.k == 1 or n == 0:
+            return self.reward.score_images(codes, vqa_lists)
+        _, _, pq = self.reward.score_images(codes * self.k, vqa_lists * self.k)
+        assert len(pq) == n * self.k, "reward returned a mismatched number of scorings"
+        avg = [[sum(pq[r * n + i][j] for r in range(self.k)) / self.k for j in range(len(pq[i]))]
+               for i in range(n)]
+        am = [sum(q) / len(q) if q else 0.0 for q in avg]
+        gm = [geometric_mean(q) if q else 0.0 for q in avg]
+        return am, gm, avg
+
+    def combine(self, am: float, gm: float) -> float:
+        return self.reward.combine(am, gm)
+
+    def __getattr__(self, name):          # health(), critique_images(), ...
+        return getattr(self.reward, name)
 
 
 def refine_reward(n: Node, reward, fail_threshold: float, break_weight: float) -> float:
@@ -892,10 +965,229 @@ def finalize_stats(s: Dict[str, float], prefix: str) -> Dict[str, float]:
 # Training step
 # ---------------------------------------------------------------------------
 
-def train_on_tree(model, rollout: TreeRollout, batch: RolloutBatch, args, gcfg: GRPOConfig,
-                  optimizer, scheduler, device) -> Dict[str, float]:
+# ---------------------------------------------------------------------------
+# Supervised critic (--critic_sft): the judge's critique as the target
+# ---------------------------------------------------------------------------
+
+SFT_STAT_KEYS = ("n_0", "n_1", "am_0", "am_1", "delta_am_1", "pass_0", "pass_1", "hurt_0", "hurt_1",
+                 "critique_0", "critique_1", "fail_0", "fail_1", "oracle_gain_0", "oracle_gain_1",
+                 "critic_stop_0", "critic_stop_1", "stop_on_stop_0", "stop_on_stop_1",
+                 "stop_on_critique_0", "stop_on_critique_1", "chain_resampled", "chain_fallback",
+                 "target_tokens", "images")
+
+
+@torch.no_grad()
+def sft_critic_rollout(model, rollout: TreeRollout, prompts: List[Dict], reward, args):
+    """One step of supervised critic training (--critic_sft). Per draft, always a depth-2 chain:
+
+        draft -> [the policy's own critique] -> depth-1 image
+
+    and both images are labelled with the judge's critique, the cross-entropy target of the critic
+    (``KIND_SUP`` tokens after ``<prefix><image><im_end>\nSelf-reflect:``, the layout the critic
+    sees at every depth in "mdp" context):
+
+      * passes every question (>= --oracle_fail_threshold)            -> NO_ISSUE_CRITIQUE ("looks good")
+      * fails something, and refining it under the oracle critique lowers the score: mean gain of
+        --sft_test_refines refinements below -(--sft_hurt_margin)     -> NO_ISSUE_CRITIQUE
+      * otherwise                                                     -> the oracle critique
+
+    The chain's own step uses the policy's critique so that depth-1 images are the ones the
+    deployed loop produces: greedy first; if it says "looks good" on a draft that fails something it
+    is re-sampled (up to --refine_resample_tries), then the oracle critique is used. A draft that
+    passes everything ends its chain.
+
+    Returns (training nodes, stat sums). Training nodes: the label rows (critique targets), and as KL
+    anchors of the image pathway (advantage 0) every draft, every depth-1 image and the first
+    --sft_anchor_refines test refinements of each labelled image.
+    """
+    was_training = model.training
+    model.eval()
+    try:
+        with rollout.sampling_context:
+            return _sft_critic_rollout(model, rollout, prompts, reward, args)
+    finally:
+        if was_training:
+            model.train()
+
+
+def _sft_critic_rollout(model, ro: TreeRollout, prompts, reward, args):
+    from llava.train.rl.oracle_critique import NO_ISSUE_CRITIQUE
+    from llava.train.rl.grpo import KIND_NONE, KIND_SUP
+    thr, R = args.oracle_fail_threshold, args.sft_test_refines
+    stats = {k: 0.0 for k in SFT_STAT_KEYS}
+
+    def fails(n):
+        return not all(q >= thr for q in n.per_question)
+
+    def oracle_text(n):
+        p = prompts[n.prompt_idx]
+        return oracle_critique(p["vqa_list"], p["skills"], n.per_question, thr)
+
+    def refine(parents, texts, source):
+        """One refined image per (parent, critique text); the critique is spliced untrained."""
+        kids = []
+        for n, t in zip(parents, texts):
+            base_seq, _ = ro._state(n)
+            seq = base_seq + ro.reflect_splice + ro._encode(" " + t) + ro.image_splice
+            kids.append(Node(prompt_idx=n.prompt_idx, round=n.round + 1, parent=n, first_born=False,
+                             seq=seq, kinds=[KIND_NONE] * len(seq), seg_start=len(seq),
+                             teacher_forced=True, reflection=t, critique_source=source))
+        if kids:
+            for c, img in zip(kids, ro._sample_images(model, [c.seq for c in kids])):
+                c.seq.extend(img)
+                c.kinds.extend([KIND_IMG] * len(img))
+                c.codes = [t - ro.img_start for t in img]
+        return kids
+
+    def critic_texts(nodes, sample):
+        if not nodes:
+            return []
+        saved = ro.cfg.reflect_sample
+        ro.cfg.reflect_sample = sample
+        try:
+            rows = [ro._state(n)[0] + ro.reflect_splice for n in nodes]
+            return [ro.tok.decode(r, skip_special_tokens=True).strip()
+                    for r in ro._sample_reflections(model, rows)]
+        finally:
+            ro.cfg.reflect_sample = saved
+
+    def says_stop(text):
+        return LOOKS_GOOD_RE.search(text) is not None
+
+    im_end_id = ro.tok.convert_tokens_to_ids("<|im_end|>")
+    assert im_end_id is not None and im_end_id != ro.tok.unk_token_id, "tokenizer has no <|im_end|>"
+
+    def label_node(n, text):
+        """The target ends where the critic should stop, as in its SFT data: a critique is followed by
+        "\\n<im_start>" (the start of the next image; <im_start> is a stop token of the deployed loop),
+        a "looks good" closes the turn with <|im_end|>. The critique and its "\\n" are encoded
+        together, as the SFT text was."""
+        base_seq, _ = ro._state(n)
+        head = base_seq + ro.reflect_splice
+        if text == NO_ISSUE_CRITIQUE:
+            ids = ro._encode(" " + text) + [im_end_id]
+        else:
+            ids = ro._encode(" " + text + "\n") + [ro.im_start_tok]
+        return Node(prompt_idx=n.prompt_idx, round=n.round + 1, parent=n, first_born=False,
+                    seq=head + ids, kinds=[KIND_NONE] * len(head) + [KIND_SUP] * len(ids),
+                    seg_start=len(head), teacher_forced=True, reflection=text, critique_source="label")
+
+    def label_level(nodes, tests_of, greedy, d):
+        """Label every image of one depth; returns the label rows and the anchor refinements."""
+        out, anchors = [], []
+        for n, g in zip(nodes, greedy):
+            tests = tests_of.get(id(n), [])
+            kind = "pass"
+            if fails(n):
+                gain = sum(t.am for t in tests) / len(tests) - n.am
+                stats[f"fail_{d}"] += 1
+                stats[f"oracle_gain_{d}"] += gain
+                kind = "hurt" if gain < -args.sft_hurt_margin else "critique"
+            text = oracle_text(n) if kind == "critique" else NO_ISSUE_CRITIQUE
+            lab = label_node(n, text)
+            out.append(lab)
+            anchors.extend(tests[:args.sft_anchor_refines])
+            stop = says_stop(g)
+            stats[f"n_{d}"] += 1
+            stats[f"{kind}_{d}"] += 1
+            stats[f"critic_stop_{d}"] += stop
+            stats[f"stop_on_{'critique' if kind == 'critique' else 'stop'}_{d}"] += stop
+            stats["target_tokens"] += len(lab.seq) - lab.seg_start
+        return out, anchors
+
+    # Depth 0: drafts, scored, and the greedy critic's verdict on each.
+    roots = []
+    for p_idx, p in enumerate(prompts):
+        prefix = ro.make_prefix(p["prompt"])
+        for g in range(ro.cfg.branch[0]):
+            roots.append(Node(prompt_idx=p_idx, round=0, parent=None, first_born=(g == 0),
+                              seq=list(prefix), kinds=[KIND_NONE] * len(prefix), seg_start=len(prefix)))
+    for n, img in zip(roots, ro._sample_images(model, [n.seq for n in roots])):
+        n.seq.extend(img)
+        n.kinds.extend([KIND_IMG] * len(img))
+        n.codes = [t - ro.img_start for t in img]
+    score_nodes(roots, prompts, reward)
+    greedy0 = critic_texts(roots, sample=False)
+
+    # The chain's own step, for the drafts that fail something: the policy's critique (greedy,
+    # re-sampled away from "looks good", then the oracle critique).
+    live = [(n, g) for n, g in zip(roots, greedy0) if fails(n)]
+    chain_text = {id(n): (g if g and not says_stop(g) else None) for n, g in live}
+    pending = [n for n, _ in live if chain_text[id(n)] is None]
+    resampled = {id(n) for n in pending}
+    for _ in range(args.refine_resample_tries):
+        if not pending:
+            break
+        for n, t in zip(pending, critic_texts(pending, sample=True)):
+            if t and not says_stop(t):
+                chain_text[id(n)] = t
+        pending = [n for n in pending if chain_text[id(n)] is None]
+    fallback = {id(n) for n in pending}
+    stats["chain_resampled"] += len(resampled) - len(fallback)
+    stats["chain_fallback"] += len(fallback)
+    failing0 = [n for n, _ in live]
+    depth1 = refine(failing0, [chain_text[id(n)] or oracle_text(n) for n in failing0], "policy")
+    for c in depth1:
+        if id(c.parent) in fallback:
+            c.critique_source, c.critique_fallback = "oracle", True
+    # Test refinements of the failing drafts under the oracle critique (the "does refining help" test).
+    tests0 = refine([n for n in failing0 for _ in range(R)], [oracle_text(n) for n in failing0 for _ in range(R)], "oracle")
+    score_nodes(depth1 + tests0, prompts, reward)
+    tests_of: Dict[int, List[Node]] = {}
+    for t in tests0:
+        tests_of.setdefault(id(t.parent), []).append(t)
+    labels0, anchors0 = label_level(roots, tests_of, greedy0, 0)
+
+    # Depth 1: the same for the chain's depth-1 images.
+    greedy1 = critic_texts(depth1, sample=False)
+    failing1 = [n for n in depth1 if fails(n)]
+    tests1 = refine([n for n in failing1 for _ in range(R)], [oracle_text(n) for n in failing1 for _ in range(R)], "oracle")
+    score_nodes(tests1, prompts, reward)
+    for t in tests1:
+        tests_of.setdefault(id(t.parent), []).append(t)
+    labels1, anchors1 = label_level(depth1, tests_of, greedy1, 1)
+
+    stats["am_0"] += sum(n.am for n in roots)
+    stats["am_1"] += sum(n.am for n in depth1)
+    stats["delta_am_1"] += sum(n.am - n.parent.am for n in depth1)
+    stats["images"] += len(roots) + len(depth1) + len(tests0) + len(tests1)
+    return roots + depth1 + anchors0 + anchors1 + labels0 + labels1, stats
+
+
+def sft_critic_metrics(s: Dict[str, float]) -> Dict[str, float]:
+    """Stat sums (all ranks) -> train/ metrics. d = 0: drafts, d = 1: depth-1 images."""
+    m = {"train/target_tokens": s["target_tokens"], "train/images": s["images"]}
+    for d in (0, 1):
+        n = max(s[f"n_{d}"], 1.0)
+        stop_lab = s[f"pass_{d}"] + s[f"hurt_{d}"]
+        m[f"train/sft_states_{d}"] = s[f"n_{d}"]
+        m[f"train/am_{d}"] = s[f"am_{d}"] / n
+        m[f"train/label_pass_{d}"] = s[f"pass_{d}"] / n                 # label "looks good": passes everything
+        m[f"train/label_hurt_{d}"] = s[f"hurt_{d}"] / n                 # label "looks good": refining lowers the score
+        m[f"train/label_critique_{d}"] = s[f"critique_{d}"] / n         # label = the oracle critique
+        m[f"train/oracle_gain_{d}"] = s[f"oracle_gain_{d}"] / max(s[f"fail_{d}"], 1.0)   # mean gain of the test refinements
+        m[f"train/critic_stop_{d}"] = s[f"critic_stop_{d}"] / n         # greedy critic says "looks good"
+        m[f"train/critic_stop_when_label_stop_{d}"] = s[f"stop_on_stop_{d}"] / max(stop_lab, 1.0)        # want 1
+        m[f"train/critic_stop_when_label_critique_{d}"] = s[f"stop_on_critique_{d}"] / max(s[f"critique_{d}"], 1.0)   # want 0
+    m["train/delta_am_1"] = s["delta_am_1"] / max(s["n_1"], 1.0)        # gain of the chain's own step (policy critique)
+    m["train/chain_resampled"] = s["chain_resampled"] / max(s["fail_0"], 1.0)
+    m["train/chain_fallback"] = s["chain_fallback"] / max(s["fail_0"], 1.0)
+    return m
+
+
+def token_kl_scale(kl_scale: torch.Tensor, kinds: torch.Tensor, args) -> torch.Tensor:
+    """Per-token multiplier of ``kl_coef``: the rows' own scale (frozen rounds),
+    times ``kl_coef_img / kl_coef`` on the image tokens (--kl_coef_img)."""
+    if getattr(args, "kl_coef_img", None) is None:
+        return kl_scale
+    return torch.where(kinds == KIND_IMG, kl_scale * (args.kl_coef_img / args.kl_coef), kl_scale)
+
+
+def train_on_tree(model, rollout: TreeRollout, batch: Optional[RolloutBatch], args, gcfg: GRPOConfig,
+                  optimizer, scheduler, device, nodes: Optional[List[Node]] = None) -> Dict[str, float]:
+    """``nodes``: the training nodes themselves (--critic_sft), instead of those of ``batch``."""
     img_start, img_end = rollout.img_start, rollout.img_end
-    leaves = sorted(rollout.training_nodes(batch), key=lambda n: len(n.seq))
+    leaves = sorted(nodes if nodes is not None else rollout.training_nodes(batch), key=lambda n: len(n.seq))
     if not args.train_images:
         # Only critique tokens train, and a critique's followers carry it as
         # KIND_NONE: their rows would run a full forward for an empty loss.
@@ -904,7 +1196,14 @@ def train_on_tree(model, rollout: TreeRollout, batch: RolloutBatch, args, gcfg: 
     rows = [rollout.build_training_rows(m, args.reflect_token_weight, args.train_drafts,
                                         args.train_images, args.image_adv_scale,
                                         args.critique_anchor_weight) for m in micro]
-    denom = max(float(sum(r["weight"].sum() for r in rows)), 1.0)
+    # Supervised critique targets (KIND_SUP, --critic_sft) are averaged over their own weight, so the
+    # cross-entropy per target token does not shrink with the number of image tokens in the step;
+    # every other trained token (policy gradient + KL) is averaged over the rest of the weight.
+    w_total = float(sum(r["weight"].sum() for r in rows))
+    w_sup = float(sum((r["weight"] * (r["pos_kind"] == KIND_SUP)).sum() for r in rows))
+    denom = max(w_total - w_sup, 1.0)
+    sup_denom = max(w_sup, 1.0)
+    metric_denom = max(w_total, 1.0)
     n_tokens = int(sum(r["train_mask"].sum() for r in rows))
 
     # Reference log-probs (adapters off) are fixed for the whole step.
@@ -935,9 +1234,9 @@ def train_on_tree(model, rollout: TreeRollout, batch: RolloutBatch, args, gcfg: 
             weight = r["weight"].to(device)[:, 1:][sel]
             kinds = pk[:, 1:][sel]
             loss, metrics = grpo_loss(logp, old_logps[i], ref_logps[i], adv, weight, kinds, denom, gcfg,
-                                      kl_scale=r["kl_scale"].to(device)[:, 1:][sel],
+                                      kl_scale=token_kl_scale(r["kl_scale"].to(device)[:, 1:][sel], kinds, args),
                                       rounds=r["round"].to(device)[:, 1:][sel],
-                                      num_rounds=rollout.cfg.num_rounds)
+                                      num_rounds=rollout.cfg.num_rounds, sup_denom=sup_denom)
             loss.backward()
             w = float(weight.sum())
             for k, v in metrics.items():
@@ -959,12 +1258,17 @@ def train_on_tree(model, rollout: TreeRollout, batch: RolloutBatch, args, gcfg: 
     optimizer.zero_grad(set_to_none=True)
     for k in list(agg):
         if k not in ("loss", "grad_norm"):
-            agg[k] /= denom
+            agg[k] /= metric_denom
     # Mean KL of each round's image tokens (kl_r0 = drafts): how far that round
     # has moved from the reference. 0 when the step has no token of the round.
     for r in range(rollout.cfg.num_rounds + 1):
         part, w = agg.pop(f"kl_r{r}_part", 0.0), agg.pop(f"w_r{r}_part", 0.0)
         agg[f"kl_r{r}"] = part / w if w > 0 else 0.0
+    # Supervised critique targets (--critic_sft): mean cross-entropy / KL per target token.
+    w_sup = agg.pop("w_sup_part", 0.0)
+    ce, kl_sup = agg.pop("ce_sup_part", 0.0), agg.pop("kl_sup_part", 0.0)
+    agg["ce_sup"] = ce / w_sup if w_sup > 0 else 0.0
+    agg["kl_sup"] = kl_sup / w_sup if w_sup > 0 else 0.0
     agg["train_tokens"] = n_tokens
     return agg
 
@@ -1182,11 +1486,15 @@ def main():
     args.adv_rounds = ({int(x) for x in args.adv_rounds.split(",")} if args.adv_rounds else None)
     assert args.adv_rounds is None or args.adv_rounds <= set(range(len(branch))), \
         f"--adv_rounds {sorted(args.adv_rounds)} must be rounds of --branch (0..{len(branch) - 1})"
-    assert args.chain_siblings == 0 or (len(branch) >= 2 and args.images_per_critique == 1), \
-        "--chain_siblings needs len(--branch) >= 2 and --images_per_critique 1"
-    assert args.chain_siblings == 0 or args.critique_source != "policy", \
-        "--chain_siblings needs frozen critiques (--critique_source oracle | hybrid): the siblings share one"
+    assert args.chain_siblings == 0 or len(branch) >= 2, "--chain_siblings needs len(--branch) >= 2"
+    # Chain mode with frozen critiques (oracle | hybrid): --chain_siblings images share one critique at
+    # the branch round. With --critique_source policy: --chain_siblings sampled critiques at the branch
+    # round, each with --images_per_critique images (critic training at every depth).
+    assert args.chain_siblings == 0 or args.critique_source == "policy" or args.images_per_critique == 1, \
+        "--chain_siblings with frozen critiques needs --images_per_critique 1"
     assert args.images_per_critique >= 1
+    assert args.kl_coef_img is None or (args.kl_coef > 0 and args.kl_coef_img >= 0), \
+        "--kl_coef_img needs --kl_coef > 0 (it is applied as a multiple of --kl_coef)"
     assert not args.anchor_critiques or args.critique_source != "policy", \
         "--anchor_critiques needs frozen critiques (--critique_source oracle | hybrid)"
     assert args.images_per_critique == 1 or args.critique_source == "policy", \
@@ -1211,6 +1519,7 @@ def main():
                 f"anchor_critiques={args.anchor_critiques} "
                 f"critique_anchor_weight={args.critique_anchor_weight} "
                 f"kl_ratio_max={args.kl_ratio_max} "
+                f"kl_coef={args.kl_coef} kl_coef_img={args.kl_coef if args.kl_coef_img is None else args.kl_coef_img} "
                 f"context_mode={args.context_mode} chain_siblings={args.chain_siblings} "
                 f"chain_round_weights={args.chain_round_weights} "
                 f"adv_rounds={sorted(args.adv_rounds) if args.adv_rounds else 'all'} "
@@ -1243,10 +1552,27 @@ def main():
     else:
         reward = build_latent_reward(args, model, base, tokenizer, image_start_id,
                                      num_image_tokens, device)
+    # Training rollouts may score every image several times (--reward_scorings);
+    # validation keeps ``reward`` (one scoring). The latent reward is deterministic.
+    assert args.reward_scorings >= 1, "--reward_scorings must be >= 1"
+    train_reward = reward
+    if args.reward_scorings > 1:
+        if args.reward_kind == "pixel":
+            train_reward = RepeatedScoringReward(reward, args.reward_scorings)
+        else:
+            rank0_print("--reward_scorings ignored: the latent reward is deterministic.")
+    rank0_print(f"reward scorings per image: training {getattr(train_reward, 'k', 1)}, validation 1")
     gcfg = GRPOConfig(clip_eps=args.clip_eps, kl_coef=args.kl_coef, adv_norm=args.adv_norm,
                       adv_std_floor=args.adv_std_floor,
                       reflect_token_weight=args.reflect_token_weight,
-                      kl_ratio_max=args.kl_ratio_max)
+                      kl_ratio_max=args.kl_ratio_max, sup_coef=args.sft_coef)
+    if args.critic_sft:
+        assert args.context_mode == "mdp" and args.reward_kind == "pixel", \
+            "--critic_sft needs --context_mode mdp and --reward_kind pixel"
+        assert args.sft_test_refines >= 1 and args.sft_anchor_refines >= 0
+        rank0_print(f"critic_sft: sft_coef={args.sft_coef} test_refines={args.sft_test_refines} "
+                    f"hurt_margin={args.sft_hurt_margin} anchor_refines={args.sft_anchor_refines} "
+                    f"drafts/prompt={branch[0]} fail_threshold={args.oracle_fail_threshold}")
 
     dataset_seed = args.seed if args.dataset_seed is None else args.dataset_seed
     train_ds = GenEval2PromptDataset(args.data_path, seed=dataset_seed, rank=rank,
@@ -1288,9 +1614,11 @@ def main():
         oracle_fn = make_critique_fn(reward, args.oracle_fail_threshold, "oracle")
     train_critique_fn = None
     if args.critique_source == "oracle":
-        train_critique_fn = oracle_fn
+        # Same critiques as oracle_fn, but the parents are scored with the training reward.
+        train_critique_fn = (oracle_fn if train_reward is reward else
+                             make_critique_fn(train_reward, args.oracle_fail_threshold, "oracle"))
     elif args.critique_source == "hybrid":
-        train_critique_fn = make_critique_fn(reward, args.oracle_fail_threshold, "hybrid",
+        train_critique_fn = make_critique_fn(train_reward, args.oracle_fail_threshold, "hybrid",
                                              args.hybrid_oracle_frac, args.refine_resample_tries)
 
     def validate(step):
@@ -1320,12 +1648,31 @@ def main():
         prompts = next(prompt_iter)
         torch.manual_seed(args.seed * 1_000_003 + step * 7919 + rank)
         t0 = time.time()
+        if args.critic_sft:
+            # Supervised critic: its own rollout (scoring included), then the usual optimizer step.
+            sft_nodes, sft_sums = sft_critic_rollout(model, rollout, prompts, train_reward, args)
+            t1 = time.time()
+            train_metrics = train_on_tree(model, rollout, None, args, gcfg, optimizer, scheduler, device,
+                                          nodes=sft_nodes)
+            t3 = time.time()
+            if step % args.logging_steps == 0:
+                metrics = sft_critic_metrics(reduce_sum(sft_sums, device))
+                metrics.update({f"train/{k}": v for k, v in reduce_mean(train_metrics, device).items()})
+                metrics.update({"time/rollout": t1 - t0, "time/train": t3 - t1,
+                                "train/lr": scheduler.get_last_lr()[0], "train/epoch_frac":
+                                step * args.prompts_per_gpu / max(train_ds.per_epoch(), 1)})
+                log(metrics, step)
+            if args.save_steps and step % args.save_steps == 0:
+                save_checkpoint(model, optimizer, scheduler, step, args, device)
+            if args.eval_steps and val_sets and step % args.eval_steps == 0:
+                log(validate(step), step)
+            continue
         # With oracle critiques the drafts are scored inside the rollout, so
         # time/rollout then includes that part of the reward cost.
         batch = rollout.run(model, prompts, critique_fn=train_critique_fn)
         t1 = time.time()
         model.eval()
-        score_tree(batch, reward, args.draft_reward, args.stop_penalty, args.stop_threshold,
+        score_tree(batch, train_reward, args.draft_reward, args.stop_penalty, args.stop_threshold,
                    args.oracle_fail_threshold, args.break_weight,
                    stop_reward=args.stop_reward, critique_break_weight=args.critique_break_weight)
         adv_counts = assign_advantages(batch, args, gcfg)

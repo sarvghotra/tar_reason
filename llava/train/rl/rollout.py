@@ -58,6 +58,13 @@ depth gets a clean sibling group. A chain that stops earlier (its image passes
 every question, or a "looks good" critique) simply has nothing to fix there.
 Chain nodes before ``k*`` are alone in their group, so their advantage is 0
 (they keep the KL term, like a lone draft).
+
+Chain mode with SAMPLED critiques (no ``critique_fn``; critic training): the
+single steps before ``k*`` sample one critique and one image each (the loop as
+deployed, advantage 0), and at ``k*`` the node gets ``B`` sampled critiques
+with ``images_per_critique`` images each, i.e. ``B x M`` children: one critique
+group per chain at depth ``k*``. A single step whose critique says "looks
+good" ends the chain there.
 """
 
 import contextlib
@@ -530,6 +537,10 @@ class TreeRollout:
             out.append(lead)
             lead.parent.children.append(lead)
             if lead.looks_good:
+                continue
+            if lead.round < lead.branch_round:
+                # Chain mode with sampled critiques: before its branch round a
+                # chain takes single steps (one critique, one image).
                 continue
             for _ in range(M - 1):
                 f = Node(prompt_idx=lead.prompt_idx, round=lead.round, parent=lead.parent,

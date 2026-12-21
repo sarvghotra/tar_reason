@@ -22,6 +22,9 @@ KIND_CRIT = 3   # frozen critique text (oracle / policy, spliced): trained with
                 # advantage 0, i.e. only the KL-to-reference term touches it.
                 # An anchor for the untrained critic, which otherwise drifts
                 # through the shared LoRA (t4: 'looks good' 0.12 -> 0.60).
+KIND_SUP = 4    # supervised critique target (--critic_sft): the judge's critique
+                # of this image, trained with cross-entropy (-sup_coef * logp);
+                # no policy-gradient and no KL term on these tokens.
 
 # Rows of hidden states pushed through lm_head at once; with the 217K vocab
 # this bounds the fp32 logits buffer to ~0.9 GB.
@@ -44,6 +47,8 @@ class GRPOConfig:
     # (the -d term keeps the loss growing, the gradient coefficient exp(d) - 1
     # is capped at kl_ratio_max - 1, same direction). 0 = exact k3.
     kl_ratio_max: float = 0.0
+    # Cross-entropy coefficient on KIND_SUP tokens (supervised critique targets).
+    sup_coef: float = 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -160,12 +165,14 @@ def grpo_loss(logp: torch.Tensor, old_logp: torch.Tensor, ref_logp: torch.Tensor
               adv: torch.Tensor, weight: torch.Tensor, kinds: torch.Tensor,
               denom: float, cfg: GRPOConfig,
               kl_scale: Optional[torch.Tensor] = None, rounds: Optional[torch.Tensor] = None,
-              num_rounds: int = -1):
+              num_rounds: int = -1, sup_denom: Optional[float] = None):
     """Token-level clipped surrogate + KL(policy || ref) estimator.
 
     All inputs are flat (N,) over the trainable tokens of one micro-batch.
     ``denom`` is the total token weight of the whole optimizer step so the
-    micro-batch losses sum to a proper weighted mean.
+    micro-batch losses sum to a proper weighted mean. With ``sup_denom`` (the
+    step's total KIND_SUP weight) the KIND_SUP cross-entropy is divided by it
+    instead, and ``denom`` should then be the weight of the other tokens only.
     ``kl_scale`` (N,) multiplies ``kl_coef`` per token (a stronger anchor on
     frozen rounds). With ``rounds`` (N,: the round of the node owning each
     token) and ``num_rounds`` the metrics carry, per round r, ``kl_r<r>_part``
@@ -189,8 +196,15 @@ def grpo_loss(logp: torch.Tensor, old_logp: torch.Tensor, ref_logp: torch.Tensor
     kl = d_exp.exp() - d - 1.0
 
     kl_term = cfg.kl_coef * kl if kl_scale is None else cfg.kl_coef * kl_scale * kl
-    tok = weight * (pg + kl_term)
-    loss = tok.sum() / denom
+    sup = kinds == KIND_SUP
+    if sup_denom is None:
+        tok = weight * torch.where(sup, -cfg.sup_coef * logp, pg + kl_term)
+        loss = tok.sum() / denom
+    else:
+        # KIND_SUP cross-entropy over its own step weight; the rest over ``denom``.
+        rl_tok = weight * torch.where(sup, torch.zeros_like(logp), pg + kl_term)
+        sup_tok = weight * torch.where(sup, -cfg.sup_coef * logp, torch.zeros_like(logp))
+        loss = rl_tok.sum() / denom + sup_tok.sum() / sup_denom
 
     with torch.no_grad():
         w = weight
@@ -210,6 +224,11 @@ def grpo_loss(logp: torch.Tensor, old_logp: torch.Tensor, ref_logp: torch.Tensor
             "kl_crit": float((kl[crit]).mean()) if crit.any() else 0.0,
             # Share of trained tokens whose KL gradient the cap bounded.
             "kl_capped_frac": float((w * (d_exp < d)).sum() / wsum),
+            # Supervised critique targets: summed parts, turned into the mean
+            # cross-entropy / KL per target token after aggregation (ce_sup, kl_sup).
+            "ce_sup_part": float((w * (-logp) * sup).sum() / wsum),
+            "kl_sup_part": float((w * kl * sup).sum() / wsum),
+            "w_sup_part": float((w * sup).sum() / wsum),
         }
         if rounds is not None:
             for r in range(num_rounds + 1):
